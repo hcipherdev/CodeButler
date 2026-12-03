@@ -23,10 +23,9 @@ stays local in each repository's `.code-butler/` directory. An optional
 [encrypted cloud sync](#encrypted-cloud-sync-optional) can carry it between
 your computers.
 
-> **Requires Node.js 24 or newer and Git** on macOS, Windows, or Linux. Install
-> from source for now (see [Quick Start](#quick-start)); the npm package is
-> still the retired 1.x release. The desktop app for macOS (Apple silicon) and
-> Windows 10/11 installs the CLI, MCP server and background watcher for you.
+> Install the standalone CLI from npm on macOS, Windows, or Linux with
+> **Node.js 24 or newer and Git**. The desktop app for macOS (Apple silicon)
+> and Windows 10/11 includes the CLI, MCP server, and background watcher.
 
 ## Why Use It
 
@@ -109,15 +108,15 @@ Memory can come from:
   older Node versions cannot run it. Some earlier Node 24 releases print a
   harmless SQLite `ExperimentalWarning`; updating Node removes it.
 - Git
-- For encrypted cloud sync only: macOS or Windows, and a Rust toolchain to build
-  the native crypto helper (see Quick Start)
+- Encrypted cloud sync is available on macOS and Windows. Building its native
+  crypto helper from source requires a Rust toolchain.
 
 ## Quick Start
 
 Install the standalone CLI from npm:
 
 ```bash
-npm install -g code-butler@2.0.2
+npm install -g code-butler
 code-butler --version
 ```
 
@@ -144,7 +143,7 @@ cd CodeButler
 npm ci
 npm run package:crypto   # only for encrypted cloud sync; needs Rust
 npm pack
-npm install -g ./code-butler-2.0.2.tgz
+npm install -g "./code-butler-$(node -p 'require("./package.json").version').tgz"
 code-butler --version
 ```
 
@@ -171,7 +170,8 @@ cd CodeButler
 npm ci
 npm run package:crypto   # only for encrypted cloud sync; needs Rust
 npm pack
-npm install -g .\code-butler-2.0.2.tgz
+$version = node -p "require('./package.json').version"
+npm install -g ".\code-butler-$version.tgz"
 code-butler --version
 ```
 
@@ -195,14 +195,18 @@ available on Linux yet.
 
 ### Update
 
-From your `CodeButler` folder, pull and reinstall:
+If you installed from npm, rerun `npm install -g code-butler` to update.
+
+For a source install on macOS or Linux, pull and reinstall from your
+`CodeButler` folder. On Windows, run `git pull` and repeat the Windows build
+and install steps above.
 
 ```bash
 git pull
 npm ci
-npm run package:crypto   # only if you use encrypted cloud sync
+npm run package:crypto   # only on macOS if you use encrypted cloud sync
 npm pack
-npm install -g ./code-butler-2.0.2.tgz   # use the file name npm pack prints
+npm install -g "./code-butler-$(node -p 'require("./package.json").version').tgz"
 ```
 
 ### Set up a project
@@ -430,13 +434,13 @@ Once connected, agents can call tools such as:
 - `investigate_project_history`
 - `summarize_recent_activity`
 
-All 34 tools and their inputs are listed in
-[MCP setup](docs/mcp-setup.md#mcp-tools).
+See [MCP setup](docs/mcp-setup.md#mcp-tools) for the full list of tools and
+their inputs.
 
 ## Build From Source
 
-The Quick Start installs from source. For development, clone the repository,
-install dependencies, and build the CLI without installing it globally:
+For development, clone the repository, install dependencies, and build the CLI
+for local use:
 
 ```bash
 npm install
@@ -485,7 +489,8 @@ npm ci
 .\node_modules\.bin\tsc.cmd -p tsconfig.build.json
 npm run package:crypto   # optional: needs Rust; required for encrypted cloud sync
 npm pack --ignore-scripts
-npm install -g .\code-butler-2.0.2.tgz
+$version = node -p "require('./package.json').version"
+npm install -g ".\code-butler-$version.tgz"
 
 code-butler --help
 ```
@@ -501,7 +506,8 @@ $env:PATH = "$nodePrefix;$env:PATH"
 & ".\node_modules\.bin\tsc.cmd" -p tsconfig.build.json
 & "$nodePrefix\npm.cmd" run package:crypto
 & "$nodePrefix\npm.cmd" pack --ignore-scripts
-& "$nodePrefix\npm.cmd" install -g --prefix $nodePrefix .\code-butler-2.0.2.tgz
+$version = & "$nodePrefix\node.exe" -p "require('./package.json').version"
+& "$nodePrefix\npm.cmd" install -g --prefix $nodePrefix ".\code-butler-$version.tgz"
 ```
 
 Then configure Codex globally:
