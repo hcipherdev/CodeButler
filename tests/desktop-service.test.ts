@@ -24,7 +24,7 @@ import { readProjectOperationStatus, withProjectGate } from "../src/cloud/gate.j
 import { activeForegroundIntent, renewForegroundIntent } from "../src/cloud/foreground.js";
 import { ReviewStartCancelledError, runDesktopMemoryReview } from "../src/desktop/service.js";
 import { AutomaticSyncOwner } from "../src/cloud/sync-owner.js";
-import { globalWatchDirectory, registerWatchedProject, runGlobalWatch } from "../src/global-watch.js";
+import { globalWatchDirectory, recordManualWatchRun, registerWatchedProject, runGlobalWatch } from "../src/global-watch.js";
 import { NativeSecurity } from "../src/cloud/native-security.js";
 
 describe("desktop engine contract", () => {
@@ -401,11 +401,45 @@ describe("desktop engine contract", () => {
       entered(); await new Promise<void>(resolve => { release = resolve; }); progress.clear();
     }, { name: "Applying memory choice" });
     await acquired;
-    expect(await handleDesktopRequest({ version: 1, action: "project.operation.status", root })).toMatchObject({
-      operation: { name: "Applying memory choice", pid: process.pid, progress: { phase: "uploading", sentBytes: 6_000_000, totalBytes: 13_000_000 } }
-    });
-    release(); await holding;
+    try {
+      const operation = { name: "Applying memory choice", pid: process.pid, progress: { phase: "uploading", sentBytes: 6_000_000, totalBytes: 13_000_000 } };
+      expect(await handleDesktopRequest({ version: 1, action: "project.operation.status", root })).toMatchObject({ operation });
+      expect(await handleDesktopRequest({ version: 1, action: "project.sync.view-status", root })).toMatchObject({ localBusy: false, operation });
+    } finally { release(); await holding; }
     expect(await handleDesktopRequest({ version: 1, action: "project.operation.status", root })).toEqual({});
+  });
+
+  it("reads sync status through a held maintenance lock and defers mutations until a new request", async () => {
+    registerWatchedProject(root);
+    recordManualWatchRun(root, [{ outcome: "success", stage: "ingestion" }]);
+    saveBinding(root, {
+      projectId: "test-cloud-project", server: "https://cloud.example.test", vaultId: "test-vault",
+      enabled: true, revision: 17, fingerprint: "0".repeat(64), status: "synced", lastSync: new Date().toISOString()
+    });
+    let release!: () => void, entered!: () => void;
+    const acquired = new Promise<void>(resolve => { entered = resolve; });
+    const holding = withProjectGate(root, async () => {
+      entered();
+      await new Promise<void>(resolve => { release = resolve; });
+    }, { name: "Watcher maintenance commit" });
+    await acquired;
+    const saveChange = vi.fn();
+    const statusRequest = { version: 1, action: "project.sync.view-status", root };
+    try {
+      await expect(handleDesktopRequest(statusRequest)).resolves.toMatchObject({
+        project: { name: "project", lastRun: { outcome: "success", stage: "ingestion" } },
+        cloud: { status: "synced", revision: 17 },
+        checkedAt: expect.any(String), localBusy: true,
+        operation: { name: "Watcher maintenance commit" }
+      });
+      await expect(handleDesktopRequest({ version: 1, action: "cloud.sync.set-enabled", root, enabled: false, confirmed: true },
+        { setCloudSyncEnabled: saveChange })).rejects.toThrow("active");
+      await expect(handleDesktopRequest({ version: 1, action: "secrets.sync.status", root })).resolves.toMatchObject({ enabled: false });
+    } finally { release(); await holding; }
+    const ready = await handleDesktopRequest(statusRequest);
+    expect(ready).toMatchObject({ localBusy: false, cloud: { enabled: true } });
+    expect(ready).not.toHaveProperty("operation");
+    expect(saveChange).not.toHaveBeenCalled();
   });
 
   it("reports legacy lock owners and ignores dead owners", async () => {
@@ -660,6 +694,20 @@ describe("desktop engine contract", () => {
     expect(generate).toHaveBeenCalledTimes(1);
     await expect(handleDesktopRequest({ version: 1, action: "project.overview.narrative-status", root }))
       .resolves.toMatchObject({ status: { stale: false } });
+
+    const store = openConfiguredMemoryStore(root);
+    store.init();
+    try {
+      rememberProjectMemory(store, { type: "decision", text: "Ship releases from the default branch.", scope: { kind: "project" } });
+    } finally { store.close(); }
+    await expect(handleDesktopRequest({ version: 1, action: "project.overview.narrative-status", root }))
+      .resolves.toMatchObject({ status: { stale: true, memorySectionsPending: true } });
+    await expect(handleDesktopRequest({ version: 1, action: "project.summary.refresh", root }, {
+      projectSummaryOptions: { generator: { generate } }
+    })).resolves.toMatchObject({ generated: true, memorySectionsOnly: true });
+    expect(readFileSync(join(root, ".code-butler", "project-summary.md"), "utf8"))
+      .toContain("Ship releases from the default branch.");
+    expect(generate).toHaveBeenCalledTimes(1);
   });
 
   it("filters memory health and reads quality reasons for candidate memories", async () => {

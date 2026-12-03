@@ -53,6 +53,13 @@ describe("watcher maintenance skip", () => {
     expect(first.maintenanceSkipped).toBeUndefined();
     expect(first.promotions).toBeDefined();
     const record = readFileSync(recordPath(root), "utf8");
+    const timingPath = join(root, ".code-butler", "watcher-timing.json");
+    const firstTiming = JSON.parse(readFileSync(timingPath, "utf8"));
+    expect(firstTiming.maintenanceSkipped).toBe(false);
+    for (const phase of ["waitMs", "holdMs", "dueCheckMs", "usageMs", "promotionMs", "invalidationsMs", "retentionMs"]) {
+      expect(firstTiming.maintenance[phase]).toBeGreaterThanOrEqual(0);
+    }
+    expect(firstTiming.lastMaintenance).toEqual({ ...firstTiming.maintenance, recordedAt: expect.any(String) });
 
     const second = await pass(root, config);
     expect(second.maintenanceSkipped).toBe(true);
@@ -60,8 +67,11 @@ describe("watcher maintenance skip", () => {
     expect(second.retention).toBeUndefined();
     expect(readFileSync(recordPath(root), "utf8")).toBe(record);
 
-    const timing = JSON.parse(readFileSync(join(root, ".code-butler", "watcher-timing.json"), "utf8"));
-    expect(timing).toMatchObject({ maintenanceSkipped: true });
+    const timing = JSON.parse(readFileSync(timingPath, "utf8"));
+    expect(timing).toMatchObject({
+      maintenanceSkipped: true, maintenance: { promotionMs: 0, invalidationsMs: 0, retentionMs: 0 },
+      lastMaintenance: firstTiming.lastMaintenance
+    });
     for (const field of ["preparationMs", "extractionPrepMs", "maintenanceMs", "gateHoldMs", "importMs", "totalMs"])
       expect(typeof timing[field]).toBe("number");
     expect(timing.gateHoldMs).toBeLessThanOrEqual(timing.totalMs);

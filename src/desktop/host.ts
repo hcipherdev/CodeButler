@@ -10,6 +10,7 @@ import { recordUnexpectedDesktopError } from "./diagnostics.js";
 import { DesktopServiceError, ReviewStartCancelledError, desktopSuccess, handleDesktopRequest, runDesktopMemoryReview } from "./service.js";
 import { CheckoutRepairRequiredError } from "../cloud/checkout-path.js";
 import { LinkReviewRequiredError } from "../cloud/project-link-review.js";
+import { OperationDeferredError } from "../cloud/outcome.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 
@@ -68,7 +69,7 @@ function safeMessage(error: unknown, diagnosticId?: string): string {
 
 function errorCode(error: unknown): DesktopFailure["error"]["code"] {
   if (error instanceof CheckoutRepairRequiredError || error instanceof LinkReviewRequiredError) return "invalid-request";
-  if(error instanceof RetrievalUnavailableError) return "busy";
+  if(error instanceof RetrievalUnavailableError || error instanceof OperationDeferredError) return "busy";
   if (error instanceof DesktopServiceError) return error.code;
   const message = error instanceof Error ? error.message : "";
   return /gate|active|busy|locked/i.test(message) ? "busy" : "internal";

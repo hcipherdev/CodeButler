@@ -1,10 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { MemoryType } from "../types.js";
 import { recordCompletedMigrationOperation } from "../operations/log.js";
+import { removeDatabaseBackup } from "./sqlite-files.js";
+
+export const DEFAULT_MIGRATION_BACKUPS = 1;
 
 export interface SchemaMigration {
   version: number;
@@ -892,6 +895,19 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
         insert or ignore into cloud_change_counter (id, shared_writes) values (1, 0);
       `);
     }
+  },
+  {
+    version: 27,
+    name: "store project rule proposals and approvals",
+    up(db: DatabaseSync) {
+      db.exec(`
+        create table project_rule_events (
+          id text primary key,
+          kind text not null check (kind in ('proposal', 'revision', 'decision')),
+          payload text not null
+        );
+      `);
+    }
   }
 ] as const;
 
@@ -1051,7 +1067,7 @@ export function initializeSchema(
     }
     if (db.prepare("pragma foreign_key_check").all().length) throw new Error("Migration failed foreign-key verification");
     db.exec("COMMIT");
-    if (backupPath) pruneMigrationBackups(databasePath, options.backupRetention ?? 2);
+    if (backupPath) pruneMigrationBackups(databasePath, options.backupRetention ?? DEFAULT_MIGRATION_BACKUPS);
   } catch (error) {
     if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
@@ -1103,7 +1119,7 @@ function createDatabaseBackup(databasePath: string): string {
 
 function pruneMigrationBackups(databasePath: string, retention: number): void {
   for (const backupPath of listMigrationBackups(databasePath).slice(Math.max(0, retention))) {
-    unlinkSync(backupPath);
+    removeDatabaseBackup(backupPath);
   }
 }
 

@@ -9,6 +9,7 @@ import { AI_JOBS, type AiJob, type AiSettings } from "./types.js";
 import type { ArtifactRetentionConfig, AutomaticReviewConfig, ExtractionConfig, ExtractorConfig, ExtractorConfigInput, InvestigatorConfig, InvestigatorConfigInput, LayerRetentionConfig, ProjectConfig, RedactionPatternConfig } from "./types.js";
 import { validateRedactionPattern } from "./privacy/policy.js";
 import { assertProjectNotRemoved } from "./cloud/removal-state.js";
+import { DEFAULT_MIGRATION_BACKUPS } from "./storage/migrations.js";
 import { isReservedEnvName, markFilledFromGlobalEnv, setProjectEnv } from "./project-env.js";
 import { evaluateProjectTrust, migrateRegisteredProjects, recordProjectTrust, sensitiveProjectSettings, type ProjectTrust } from "./project-trust.js";
 
@@ -644,7 +645,7 @@ function defaultConfig(rootDir: string, configPath: string): ProjectConfig {
       redactionPatterns: []
     },
     retention: {
-      migrationBackups: 2,
+      migrationBackups: DEFAULT_MIGRATION_BACKUPS,
       sources: {
         git: { maxAgeDays: null },
         codex: { maxAgeDays: null },
@@ -663,7 +664,7 @@ function defaultConfig(rootDir: string, configPath: string): ProjectConfig {
       artifacts: {
         logs: { ...DEFAULT_LOG_RETENTION },
         projectSummaryBackups: { maxFiles: 5 },
-        recoveryBackups: { maxFiles: 2, minAgeDays: 2 },
+        recoveryBackups: { maxFiles: 1, minAgeDays: 2 },
         cloudHandles: { reapStale: true }
       }
     },
@@ -1668,7 +1669,7 @@ function defaultConfigExamplesFile(): Record<string, unknown> {
         ]
       },
       retention: {
-        migrationBackups: 2,
+        migrationBackups: DEFAULT_MIGRATION_BACKUPS,
         sources: {
           git: { maxAgeDays: null },
           codex: { maxAgeDays: 90 },

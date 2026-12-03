@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ensureProjectConfig, loadProjectConfig } from "../src/config.js";
 import { rememberProjectMemory } from "../src/memory/remember.js";
@@ -681,6 +681,66 @@ describe("project narrative summary", () => {
     store.close();
   });
 
+  it("regenerates for a qualifying commit with legacy metadata and for later repository file edits", async () => {
+    const { rootDir, generator, outputs } = createProject();
+    const store = openMemoryStore(rootDir);
+    store.init();
+    try {
+      const config = loadProjectConfig(rootDir);
+      const refreshAt = (day: number) => ({ generator, now: () => new Date(Date.UTC(2026, 5, day)) });
+      await refreshProjectSummary(store, config, refreshAt(1));
+      const { repositoryInputs: _repository, ...legacy } = readProjectBrief(rootDir).meta!;
+      writeFileSync(join(rootDir, ".code-butler", "project-summary.meta.json"), JSON.stringify(legacy));
+      const commit = (hash: string, changedFiles: string[]) => store.addCommit({
+        hash, changedFiles, authorName: "Test", authorEmail: "test@example.com", authoredAt: "2026-06-02T00:00:00Z",
+        message: "Repository change", diffSummary: ""
+      });
+      commit("summary-only", [".code-butler/project-summary.md"]);
+      commit("implementation", ["src/lib.rs"]);
+      const changed = await refreshProjectSummaryIfDue(store, config, refreshAt(2));
+      expect(changed).toMatchObject({ generated: true, meta: { repositoryInputs: { commits: ["implementation"] } } });
+      writeFileSync(join(rootDir, "src", "lib.rs"), "pub fn encrypt_updated() {}\n");
+      expect(await refreshProjectSummaryIfDue(store, config, refreshAt(3))).toMatchObject({ generated: true });
+      writeFileSync(join(rootDir, ".code-butler", "project-summary-notes.md"), "Use the latest documented workflow.\n");
+      expect(await refreshProjectSummaryIfDue(store, config, refreshAt(4))).toMatchObject({ generated: true });
+      expect(outputs).toHaveLength(4);
+    } finally { store.close(); }
+  });
+
+  it("checks a portable summary without regenerating when repository files use CRLF", async () => {
+    const first = createProject(), second = createProject();
+    const source = openMemoryStore(first.rootDir), destination = openMemoryStore(second.rootDir);
+    source.init();
+    destination.init();
+    try {
+      const sourceConfig = loadProjectConfig(first.rootDir);
+      const destinationConfig = loadProjectConfig(second.rootDir);
+      const codePath = join("src", "lib.rs");
+      const lines = "x".repeat(64 * 1024 - 1) + "\npub fn encrypt() {}\n";
+      for (const [project, store] of [[first, source], [second, destination]] as const) {
+        store.addCommit({
+          hash: "same-commit", authorName: "Test", authorEmail: "test@example.com", authoredAt: "2026-06-01T00:00:00Z",
+          message: "Add entry point", changedFiles: ["src/lib.rs"], diffSummary: ""
+        });
+        const ending = (text: string) => project === first ? text : text.replaceAll("\n", "\r\n");
+        writeFileSync(join(project.rootDir, codePath), ending(lines));
+        writeFileSync(join(project.rootDir, "README.md"), ending("# Example Project\nA complete description.\n"));
+        writeFileSync(join(project.rootDir, ".code-butler", "project-summary-notes.md"), ending("Project notes.\n"));
+      }
+      await refreshProjectSummary(source, sourceConfig, { generator: first.generator, now: () => new Date("2026-06-01") });
+      const original = readProjectBrief(first.rootDir);
+      const copyPath = join(second.rootDir, ".code-butler", "project-summary.md");
+      writeFileSync(copyPath, original.summary);
+      writeFileSync(join(second.rootDir, ".code-butler", "project-summary.meta.json"), JSON.stringify({ ...original.meta, summaryPath: copyPath }));
+      const mtime = statSync(copyPath).mtimeMs;
+      const result = await refreshProjectSummaryIfDue(destination, destinationConfig, { generator: second.generator, now: () => new Date("2026-06-10") });
+      expect(result).toMatchObject({ checked: true, generated: false, meta: { repositoryInputs: original.meta?.repositoryInputs } });
+      expect(second.outputs).toHaveLength(0);
+      expect(statSync(copyPath).mtimeMs).toBe(mtime);
+      expect(getProjectSummaryStatus(second.rootDir, { store: destination, config: destinationConfig }).stale).toBe(false);
+    } finally { source.close(); destination.close(); }
+  });
+
   describe("memory-only changes", () => {
     const generatedAt = new Date("2026-06-15T00:00:00Z");
     const at = (days: number) => () => new Date(generatedAt.getTime() + days * 24 * 60 * 60 * 1000);
@@ -713,10 +773,14 @@ describe("project narrative summary", () => {
         expect(getProjectSummaryStatus(rootDir, { store, config }).stale).toBe(false);
 
         store.updateMemoryLifecycle(kept.id, { lifecycleStatus: "superseded" });
-        const removed = await refreshProjectSummaryIfDue(store, config, { generator, now: at(2) });
+        const removed = await refreshProjectSummary(store, config, { generator, now: at(2) });
         expect(removed.memorySectionsOnly).toBe(true);
         expect(outputs).toHaveLength(1);
         expect(readProjectBrief(rootDir).summary).not.toContain("Use local project storage.");
+        const refreshedMtime = statSync(before.summaryPath).mtimeMs;
+        const repeated = await refreshProjectSummary(store, config, { generator, now: at(3) });
+        expect(repeated).toMatchObject({ checked: true, generated: false });
+        expect(statSync(before.summaryPath).mtimeMs).toBe(refreshedMtime);
       } finally { store.close(); }
     });
 
@@ -728,15 +792,52 @@ describe("project narrative summary", () => {
       } finally { store.close(); }
     });
 
-    it("rewrites the prose once it is a week old", async () => {
-      const { generator, outputs, store, config } = await generatedProject();
+    it("defers memory changes through repeated daily checks and refreshes the lists on demand at any age", async () => {
+      const { rootDir, generator, outputs, store, config, kept, before } = await generatedProject();
       try {
-        rememberProjectMemory(store, { type: "decision", text: "Ship releases from the default branch.", scope: { kind: "project" } });
-        const result = await refreshProjectSummary(store, config, { generator, now: at(7) });
-        expect(result.generated).toBe(true);
-        expect(result.memorySectionsOnly).toBeUndefined();
-        expect(outputs).toHaveLength(2);
+        const originalMtime = statSync(before.summaryPath).mtimeMs;
+        const originalHash = createHash("sha256").update(readFileSync(before.summaryPath)).digest("hex");
+        store.updateMemoryLifecycle(kept.id, { lifecycleStatus: "superseded" });
+        expect(await refreshProjectSummaryIfDue(store, config, { generator, now: at(1) })).toMatchObject({ checked: true, generated: false });
+        store.updateMemoryLifecycle(kept.id, { lifecycleStatus: "current" });
+        rememberProjectMemory(store, {
+          type: "decision", text: "Ship releases from the default branch.", scope: { kind: "project" }, relatedFiles: ["src/lib.rs"]
+        });
+        expect(collectProjectSummaryInput(store, config).codeContext.codeFiles.map(file => file.path)).toContain("src/lib.rs");
+        for (const day of [2, 7, 8, 15]) {
+          const result = await refreshProjectSummaryIfDue(store, config, { generator, now: at(day) });
+          expect(result).toMatchObject({ checked: true, generated: false, meta: { lastCheckedAt: at(day)().toISOString() } });
+          expect(statSync(before.summaryPath).mtimeMs).toBe(originalMtime);
+          expect(createHash("sha256").update(readFileSync(before.summaryPath)).digest("hex")).toBe(originalHash);
+        }
+        expect(getProjectSummaryStatus(rootDir, { store, config, now: at(15) })).toMatchObject({
+          stale: true, memorySectionsPending: true, refreshRecommended: false, changesSince: { commits: 0, files: false }
+        });
+        const refreshed = await refreshProjectSummary(store, config, { generator, now: at(15) });
+        expect(refreshed).toMatchObject({ generated: true, memorySectionsOnly: true, meta: { lastGeneratedAt: generatedAt.toISOString() } });
+        expect(readProjectBrief(rootDir).summary).toContain("Ship releases from the default branch.");
+        expect(prose(readProjectBrief(rootDir).summary)).toEqual(prose(before.summary));
+        expect(outputs).toHaveLength(1);
       } finally { store.close(); }
+    });
+
+    it("skips a Markdown write for memory metadata changes that render the same text", async () => {
+      const { rootDir, generator, outputs, store, config, before } = await generatedProject();
+      const readMemories = store.readMemorySearchResultsByIds.bind(store);
+      const read = vi.spyOn(store, "readMemorySearchResultsByIds").mockImplementation((...args) =>
+        readMemories(...args).map(memory => ({ ...memory, relatedFiles: ["src/lib.rs"] })));
+      try {
+        const mtime = statSync(before.summaryPath).mtimeMs;
+        expect(collectProjectSummaryInput(store, config).fingerprint).not.toBe(before.meta?.fingerprint);
+        expect(await refreshProjectSummaryIfDue(store, config, { generator, now: at(9) })).toMatchObject({ checked: true, generated: false });
+        expect(getProjectSummaryStatus(rootDir, { store, config })).toMatchObject({ stale: false });
+        const updated = await refreshProjectSummary(store, config, { generator, now: at(10) });
+        expect(updated).toMatchObject({ checked: true, generated: false });
+        expect(updated.meta?.memorySectionsUpdatedAt).toBeUndefined();
+        expect(statSync(before.summaryPath).mtimeMs).toBe(mtime);
+        expect(readProjectBrief(rootDir).summary).toBe(before.summary);
+        expect(outputs).toHaveLength(1);
+      } finally { read.mockRestore(); store.close(); }
     });
 
     it("rewrites the prose when forced", async () => {
@@ -749,16 +850,21 @@ describe("project narrative summary", () => {
       } finally { store.close(); }
     });
 
-    it("rewrites the prose when the metadata cannot show what changed", async () => {
-      const { rootDir, generator, outputs, store, config } = await generatedProject();
+    it("seeds repository metadata on the first scheduled check without consuming pending memory changes", async () => {
+      const { rootDir, generator, outputs, store, config, before } = await generatedProject();
       try {
         const metaPath = join(rootDir, ".code-butler", "project-summary.meta.json");
-        const { inputDigest: _digest, ...meta } = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+        const { repositoryInputs: _repository, ...meta } = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
         writeFileSync(metaPath, `${JSON.stringify(meta, null, 2)}\n`);
         rememberProjectMemory(store, { type: "decision", text: "Ship releases from the default branch.", scope: { kind: "project" } });
-        const result = await refreshProjectSummary(store, config, { generator, now: at(1) });
-        expect(result.memorySectionsOnly).toBeUndefined();
-        expect(outputs).toHaveLength(2);
+        const result = await refreshProjectSummaryIfDue(store, config, { generator, now: at(0.5) });
+        expect(result).toMatchObject({ checked: true, generated: false, meta: { repositoryInputs: { commits: [], files: expect.any(String) } } });
+        expect(result.meta?.inputDigest).toEqual(before.meta?.inputDigest);
+        expect(readProjectBrief(rootDir).summary).toBe(before.summary);
+        expect(getProjectSummaryStatus(rootDir, { store, config }).memorySectionsPending).toBe(true);
+        expect(await refreshProjectSummaryIfDue(store, config, { generator, now: at(0.75) }))
+          .toMatchObject({ checked: false, generated: false, skippedReason: "not_due" });
+        expect(outputs).toHaveLength(1);
       } finally { store.close(); }
     });
 

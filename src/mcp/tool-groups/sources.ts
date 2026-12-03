@@ -5,15 +5,16 @@ import { z } from "zod";
 import type { ProjectMemoryToolHandlers } from "../tools.js";
 import { asCompactJsonContent, asJsonContent, compactOptionalInput, searchMaxCharsSchema } from "./shared.js";
 import { shapeSearchProjectMemory } from "../search-response.js";
-import { ruleQuerySchema, GLOBAL_RULES_INSTRUCTIONS } from "../../rules/match.js";
+import { ruleQuerySchema, RULES_INSTRUCTIONS } from "../../rules/match.js";
 import { agentRecordInputSchema, RECORD_RULE_ATTESTATION_DESCRIPTION } from "../../rules/attestations.js";
+import { projectRuleChangeSchema, projectRuleIdSchema, projectRuleInputSchema, projectRuleInspectionSchema, ruleRevisionSchema } from "../../rules/project-rules.js";
 
 export function registerSourceToolGroup(
   server: McpServer,
   handlers: ProjectMemoryToolHandlers
 ): void {
   server.registerTool("get_applicable_rules", {
-    description: GLOBAL_RULES_INSTRUCTIONS,
+    description: RULES_INSTRUCTIONS,
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: ruleQuerySchema.shape
   }, async input => ({ content: [{ type: "text" as const, text: JSON.stringify(await handlers.get_applicable_rules(input)) }] }));
@@ -22,6 +23,21 @@ export function registerSourceToolGroup(
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: agentRecordInputSchema.shape
   }, async input => asJsonContent(await handlers.record_rule_attestation(agentRecordInputSchema.parse(input))));
+  server.registerTool("propose_project_rule", {
+    description: "When the user asks to add or edit a rule in the current project, save a pending proposal. For an edit, send the project rule ID, its current revision, and the full replacement. The proposal applies only after a person approves it in Desktop or the CLI.",
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    inputSchema: {
+      operation: z.enum(["add", "edit"]),
+      rule: projectRuleInputSchema,
+      ruleId: projectRuleIdSchema.optional(),
+      expectedRevision: ruleRevisionSchema.optional()
+    }
+  }, async input => asJsonContent(await handlers.propose_project_rule(projectRuleChangeSchema.parse(input))));
+  server.registerTool("review_project_rules", {
+    description: "List pending or stale project rule proposals, or show one proposal and the current saved version. Use ruleId to read the saved rule and its revision, including disabled rules. This tool cannot approve or reject proposals.",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: projectRuleInspectionSchema.shape
+  }, async input => asJsonContent(await handlers.review_project_rules(projectRuleInspectionSchema.parse(input))));
   server.registerTool("current_project", {
     description: "Report which project-local Code Butler store this MCP server is using. When it reports no project, call it again with projectRoot set to your current working directory.",
     inputSchema: {
@@ -101,7 +117,7 @@ export function registerSourceToolGroup(
   }, async () => asJsonContent(await handlers.run_doctor()));
 
   server.registerTool("summarize_project_brief", {
-    description: "Read the human project summary, freshness metadata, on-demand agent retrieval guidance and runtime state, and bounded global core rules/catalog without mutating files. Use get_applicable_rules for planned actions and paths, and fetch all remaining required pages.",
+    description: "Read the project summary, freshness, runtime state, and bounded catalogs and always-applicable guidance for approved project and global rules. Use get_applicable_rules for planned actions and paths, and fetch all remaining required pages.",
     inputSchema: {}
   }, async () => ({ content: [{ type: "text" as const, text: JSON.stringify(await handlers.summarize_project_brief()) }] }));
 

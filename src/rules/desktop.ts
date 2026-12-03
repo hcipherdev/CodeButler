@@ -5,13 +5,13 @@ import { captureRulesFiles, createRule, deleteRule, listRules, resolveRuleConfli
 import { decodeRulesFiles, stateHash } from "./merge.js";
 import { rulesDir } from "./identity.js";
 import { globalRulesSyncStatus, setGlobalRulesSyncEnabled, syncGlobalRules } from "./sync.js";
-import { descriptionSchema, draftGlobalRule, ruleAssistanceStatus, type RuleAssistanceDependencies } from "./assistance.js";
+import { descriptionSchema, draftGlobalRule, draftProjectRule, ruleAssistanceStatus, type RuleAssistanceDependencies } from "./assistance.js";
 
 const version = z.literal(1), hash = z.string().regex(/^[a-f0-9]{64}$/);
 const input = ruleSchema.omit({ id: true, schemaVersion: true, updatedAt: true });
 export const rulesRequestSchemas = [
   z.object({ version, action: z.literal("rules.assistance.status") }).strict(),
-  z.object({ version, action: z.literal("rules.draft"), description: descriptionSchema }).strict(),
+  z.object({ version, action: z.literal("rules.draft"), description: descriptionSchema, scope: z.enum(["global", "project"]).optional() }).strict(),
   z.object({ version, action: z.literal("rules.list") }).strict(),
   z.object({ version, action: z.literal("rules.create"), input, expectedRevision: hash }).strict(),
   z.object({ version, action: z.literal("rules.update"), id: ruleIdSchema, patch: input.partial().extend({ verification: verificationSchema.nullable().optional() }), expectedHash: hash }).strict(),
@@ -36,7 +36,10 @@ export async function handleRulesDesktopRequest(request: RulesDesktopRequest, op
   switch (request.action) {
     case "rules.assistance.status": return ruleAssistanceStatus();
     // A person asked for this draft, so a connection limited to work they start may serve it.
-    case "rules.draft": return withAiTrigger("user", () => draftGlobalRule(request.description, options));
+    case "rules.draft": {
+      const draft = request.scope === "project" ? draftProjectRule : draftGlobalRule;
+      return withAiTrigger("user", () => draft(request.description, options));
+    }
     case "rules.list": return rulesDesktopList();
     case "rules.create": return createRule(request.input, undefined, request.expectedRevision);
     case "rules.update": {

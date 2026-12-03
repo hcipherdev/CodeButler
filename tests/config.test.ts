@@ -76,7 +76,7 @@ describe("project config", () => {
     });
     expect(defaults.sources.git.enabled).toBe(true);
     expect(defaults.promotion.confidenceThreshold).toBe(0.85);
-    expect(defaults.retention?.artifacts.recoveryBackups).toEqual({ maxFiles: 2, minAgeDays: 2 });
+    expect(defaults.retention?.artifacts.recoveryBackups).toEqual({ maxFiles: 1, minAgeDays: 2 });
     expect(defaults.extractor.provider).toBe("openai-compatible");
     expect(defaults.sources.codex.roots).toEqual([
       join(homedir(), ".codex", "sessions"),
@@ -101,7 +101,7 @@ describe("project config", () => {
     });
     expect(defaults.privacy).toEqual({ allowRemoteEmbeddings: false, allowRemoteModels: false, redactionPatterns: [] });
     expect(defaults.trust).toEqual({ status: "none-needed", ignored: [] });
-    expect(defaults.retention!.migrationBackups).toBe(2);
+    expect(defaults.retention!.migrationBackups).toBe(1);
     expect(defaults.retention!.sources.manual.maxAgeDays).toBeNull();
     expect(defaults.retention!.artifacts.logs.maxBytes).toBe(5 * 1024 * 1024);
 
@@ -408,7 +408,7 @@ describe("project config", () => {
       envRoot: rootDir
     });
     expect(config.privacy).toEqual({ allowRemoteEmbeddings: false, allowRemoteModels: false, redactionPatterns: [] });
-    expect(config.retention!.migrationBackups).toBe(2);
+    expect(config.retention!.migrationBackups).toBe(1);
   });
 
   it.each([

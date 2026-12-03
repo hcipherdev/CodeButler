@@ -2,7 +2,7 @@
 
 Global rules are Markdown instructions you maintain across projects. Use **Global rules** in the desktop sidebar, or edit the Markdown files directly. Rules start empty, and encrypted sync starts disabled.
 
-Only you save, edit, enable, delete, and resolve rules. Optional desktop AI assistance prepares an unsaved draft when you explicitly request it. Agents receive the read-only `get_applicable_rules` tool, plus `record_rule_attestation`, which writes only verification results (see [Verification results](#verification-results)), never rules. Project ingestion, extraction, promotion, and memory reconciliation cannot use the global rules store. Files remain subject to normal operating-system permissions.
+Only you save, edit, enable, delete, and resolve global rules. Optional desktop AI assistance prepares an unsaved draft when you explicitly request it. Agents can read rules with `get_applicable_rules` and record verification results with `record_rule_attestation`. Project ingestion, extraction, promotion, and memory reconciliation cannot use the global rules store. Files remain subject to normal operating-system permissions. [Verification results](#verification-results)
 
 ## Add a rule
 
@@ -99,9 +99,26 @@ code-butler rules attest ssh-hardening --subject ssh-host:SHA256:<fingerprint> -
 code-butler rules revoke ssh-hardening --subject ssh-host:SHA256:<fingerprint>
 ```
 
-Agents use `get_applicable_rules({ mode?, actions?, paths?, task?, ids?, targetEnvironment?, subjects?, cursor? })`. Responses contain matching evidence, verified applicability conditions, unresolved conditions/locations, diagnostics, revision, and pagination. Required rules come first, with severity and stable ID ordering within each group. Fetch all `requiredRemaining` pages before acting. A changed request context or rule collection invalidates its cursor; restart the original query. Catalog entries are an index: fetch matching bodies before using them.
+Agents use `get_applicable_rules({ scope?, mode?, actions?, paths?, task?, ids?, targetEnvironment?, subjects?, cursor? })`. It returns approved project and global rules by default. Use `scope: "project"` or `scope: "global"` to narrow the lookup. Responses contain matching evidence, verified applicability conditions, unresolved conditions and locations, diagnostics, revision, and pagination. Required rules come first, with severity and stable ID ordering within each group. Fetch all `requiredRemaining` pages before acting. Restart the original query when its context or matched rule collection changes. Catalog entries are an index. Fetch matching bodies before using them.
 
 Serialized MCP pages have a 12 KiB limit; rule bodies are never truncated. `summarize_project_brief.globalRules` adds a 3 KiB core page and an 8 KiB catalog page with at most 100 entries. Overflow is identified with cursors or IDs. Matching still searches the entire collection. The narrative summary and its content hash are unchanged by this addition.
+
+## Project rules
+
+Open **Project Rules** on a project page to add a rule or edit, enable, and disable saved rules. When you select **Add rule**, choose **Describe with AI** or **Enter manually**, then review and save your rule. **Always apply** adds an enabled rule to the project brief. **When relevant** uses any matching action, file pattern, or keyword. Optional platform and shell filters narrow either mode.
+
+When you ask an agent to create or edit a project rule, it saves a proposal with `propose_project_rule`. The proposal becomes active after you review it and select **Approve**. Use `review_project_rules` to see the queue in chat. Review decisions are made in Desktop or in an interactive terminal.
+
+Choose **Edit and approve** in Desktop to change a pending proposal before it takes effect. In the CLI review prompt, type `edit` to open the proposal as JSON in `VISUAL` or `EDITOR` (defaults to Notepad on Windows and `vi` elsewhere). After saving and closing the editor, review the result and type `approve` to apply it. The original proposal remains in the review record.
+
+```text
+code-butler rules project list
+code-butler rules project review
+code-butler rules project review <proposal-id> --project-root /path/to/project
+code-butler rules match --scope project --path desktop/src/main.ts
+```
+
+Code Butler stores proposals, saved rules, and decisions in the local project database. When encrypted sync is enabled for the project, they sync to its linked devices. If two devices approve different edits to the same version, the common approved version stays active while you choose the version to apply. Resolve that choice in **Pending review** or with `code-butler rules project review <rule-id>`.
 
 ## Verification results
 

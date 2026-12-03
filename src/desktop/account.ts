@@ -5,7 +5,7 @@ import { AccountClient } from "../cloud/account-client.js";
 import { EncryptionError } from "../cloud/crypto-helper.js";
 import { NativeSecurity } from "../cloud/native-security.js";
 import { CloudRecoveryError, restoreCloudRecovery, restoreRecovery, rotateVault } from "../cloud/vault-client.js";
-import type { VaultState } from "../cloud/protocol-types.js";
+import type { RecoveryKit, VaultState } from "../cloud/protocol-types.js";
 import { atomicJson, defaultCloudServer, readJson, serverUrl } from "../cloud/state.js";
 import { globalConfigDir } from "../config.js";
 import { automaticSyncStatus } from "./bootstrap.js";
@@ -91,19 +91,24 @@ export async function accountSummary(): Promise<DesktopAccountStatus> {
     const result: DesktopAccountStatus = { ...local, email: profile.email, accountId: profile.id, createdAt: profile.createdAt,
       passwordSet: profile.passwordSet, passkeyCount: profile.passkeyCount, verified: true, connection: "online" };
     let remoteVaultFound = false;
+    let vaultVerified = false;
+    let useIncrementalState = false;
     try {
-      const vaultState = await client.request<VaultState>("/v2/vault/state", "GET", undefined, false);
+      const localState = await client.security.status();
+      // An unfinished setup still needs the recovery metadata from the full state.
+      useIncrementalState = localState.recoveryReady && localState.descriptor?.accountId === profile.id && localState.records.length > 0;
+      const vaultState = await client.readVaultState(useIncrementalState ? localState : null);
       remoteVaultFound = true;
       if (vaultState.cloudRecovery) result.cloudRecovery = true;
-      const localState = await client.security.status();
       if (localState.descriptor?.vaultId !== vaultState.descriptor.vaultId || localState.descriptor?.accountId !== profile.id) {
         result.device = "not-enrolled";
         if (localState.pendingRequest?.vaultId !== vaultState.descriptor.vaultId) delete result.pendingRequest;
-        return result;
+      } else {
+        await client.acceptVaultState(localState, vaultState);
+        result.device = vaultState.cloudRecovery && !localState.recoveryReady ? "setup-pending" : "enrolled";
+        vaultVerified = true;
+        Object.assign(result, await client.vaultSummary());
       }
-      await client.refreshVault();
-      const vault = await client.vaultSummary();
-      Object.assign(result, { device: vaultState.cloudRecovery && !localState.recoveryReady ? "setup-pending" : "enrolled", ...vault });
     } catch (error) {
       if (error instanceof EncryptionError && error.state === "revoked") result.device = "revoked";
       else if (error instanceof EncryptionError && error.state === "enrollment-required") {
@@ -114,7 +119,13 @@ export async function accountSummary(): Promise<DesktopAccountStatus> {
         }
       }
       // Without a verified vault response, a fresh computer must not be offered first-device initialization.
-      else result.verified = false;
+      else if (!vaultVerified) result.verified = false;
+    }
+    // Older servers omit cloud recovery metadata from incremental responses. Devices
+    // that lost vault access need it to show the appropriate restore method.
+    if (useIncrementalState && remoteVaultFound && !result.cloudRecovery && (result.device === "not-enrolled" || result.device === "revoked")) {
+      const backup = await client.request<{ recoveryKit: RecoveryKit | null }>("/v2/vault/recovery-kit", "GET", undefined, false).catch(() => undefined);
+      if (backup?.recoveryKit) result.cloudRecovery = true;
     }
     return result;
   } catch (error) {

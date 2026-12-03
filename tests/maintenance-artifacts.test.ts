@@ -156,15 +156,45 @@ describe("artifact maintenance", () => {
       "fresh",
       "2026-06-19T00:00:00.000Z"
     );
+    const prunedBackup = join(dataDir, "memory.sqlite.recovery-2026-06-01T00-00-00-000Z-test.sqlite");
+    const keptBackup = join(dataDir, "memory.sqlite.recovery-2026-06-07T00-00-00-000Z-test.sqlite");
+    for (const suffix of ["-wal", "-shm"]) {
+      writeFileSync(`${prunedBackup}${suffix}`, "old sidecar");
+      writeFileSync(`${keptBackup}${suffix}`, "kept sidecar");
+    }
+
+    expect(inspectArtifactMaintenance(rootDir, config, { now }).items).toContainEqual(expect.objectContaining({ path: prunedBackup }));
+    expect(existsSync(`${prunedBackup}-wal`)).toBe(true);
 
     const result = runArtifactMaintenance(rootDir, config, { apply: true, now });
 
     expect(result.removed).toBe(2);
-    const remaining = readdirSync(dataDir).filter((name) => name.startsWith("memory.sqlite.recovery-"));
+    expect(existsSync(`${prunedBackup}-wal`)).toBe(false);
+    expect(existsSync(`${prunedBackup}-shm`)).toBe(false);
+    expect(existsSync(`${keptBackup}-wal`)).toBe(true);
+    expect(existsSync(`${keptBackup}-shm`)).toBe(true);
+    const remaining = readdirSync(dataDir).filter((name) => name.startsWith("memory.sqlite.recovery-") && name.endsWith(".sqlite"));
     expect(remaining).toHaveLength(6);
     expect(remaining).toContain("memory.sqlite.recovery-2026-06-19T00-00-00-000Z-test.sqlite");
     expect(remaining).not.toContain("memory.sqlite.recovery-2026-06-01T00-00-00-000Z-test.sqlite");
     expect(remaining).not.toContain("memory.sqlite.recovery-2026-06-02T00-00-00-000Z-test.sqlite");
+  });
+
+  it("cleans aged orphan sidecars from timestamped backups while leaving other SQLite files alone", () => {
+    const { rootDir, dataDir } = createProject();
+    const now = new Date("2026-06-20T00:00:00.000Z");
+    const old = "2026-06-10T00:00:00.000Z";
+    const migration = join(dataDir, "memory.sqlite.backup-2026-06-10T00-00-00-000Z-aabb.sqlite");
+    const recovery = join(dataDir, "memory.sqlite.recovery-merge-2026-06-10T00-00-00-000Z-ccdd.sqlite");
+    for (const path of [`${migration}-wal`, `${recovery}-shm`]) touch(path, "orphan", old);
+    touch(`${migration}-shm`, "fresh", "2026-06-19T00:00:00.000Z");
+    touch(join(dataDir, "memory.sqlite-wal"), "live", old);
+    touch(join(dataDir, "another.sqlite-shm"), "unrelated", old);
+
+    const result = runArtifactMaintenance(rootDir, config, { apply: true, now });
+
+    expect(result.removed).toBe(2);
+    expect(readdirSync(dataDir).sort()).toEqual(["another.sqlite-shm", "memory.sqlite-wal", `memory.sqlite.backup-2026-06-10T00-00-00-000Z-aabb.sqlite-shm`].sort());
   });
 
   it("reaps cloud handles only when the recorded PID is not alive", () => {

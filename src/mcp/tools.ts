@@ -1,6 +1,7 @@
 import { readAgentContext } from "../project-summary/agent-guidance.js";
 import { gitExecutable } from "../git-executable.js";
-import { buildRulesCatalog, getApplicableRules } from "../rules/match.js";
+import { buildRuleGuidance, getApplicableRules } from "../rules/match.js";
+import { inspectProjectRules, proposeProjectRule } from "../rules/project-rules.js";
 import { recordAttestation, type RecordAttestationInput } from "../rules/attestations.js";
 import { assertOrdinaryProject } from "../rules/identity.js";
 import { withApplicability } from "../memory/scope.js";
@@ -189,6 +190,8 @@ function optionalTrust(rootDir: string): { trust?: ProjectTrustInfo } {
 
 export interface ProjectMemoryToolHandlers {
   get_applicable_rules(input: import("../rules/match.js").RuleQuery): import("../rules/match.js").RulePage;
+  propose_project_rule(input: Parameters<typeof proposeProjectRule>[1]): ReturnType<typeof proposeProjectRule>;
+  review_project_rules(input: Parameters<typeof inspectProjectRules>[1]): ReturnType<typeof inspectProjectRules>;
   record_rule_attestation(input: RecordAttestationInput): ReturnType<typeof recordAttestation>;
   /** A project session ignores projectRoot; the stdio router uses it to bind a project. */
   current_project(input?: { projectRoot?: string }): CurrentProjectInfo | UnboundProjectInfo | Promise<CurrentProjectInfo | UnboundProjectInfo>;
@@ -313,7 +316,7 @@ export interface ProjectMemoryToolHandlers {
   summarize_project_state(): ProjectSummary;
   summarize_memory_health(): ReturnType<typeof summarizeMemoryHealth>;
   run_doctor(): DoctorReport;
-  summarize_project_brief(): ProjectBrief & ReturnType<typeof readAgentContext> & { globalRules?: ReturnType<typeof buildRulesCatalog>; trust?: ProjectTrustInfo };
+  summarize_project_brief(): ProjectBrief & ReturnType<typeof readAgentContext> & ReturnType<typeof buildRuleGuidance> & { trust?: ProjectTrustInfo };
   refresh_project_summary(input: { force?: boolean }): Promise<ProjectSummaryRefreshResult>;
 }
 
@@ -345,6 +348,8 @@ export function createProjectMemoryToolHandlers(
   const investigationOptions = { config, ...(options.aroundModelCall === undefined ? {} : { aroundModelCall: options.aroundModelCall }) };
   return {
     get_applicable_rules(input) { return getApplicableRules(rootDir, input); },
+    propose_project_rule(input) { return proposeProjectRule(rootDir, input); },
+    review_project_rules(input) { return inspectProjectRules(rootDir, input); },
     record_rule_attestation(input) { return recordAttestation(input, { by: "agent", projectRoot: rootDir }); },
     current_project() {
       return {
@@ -525,7 +530,7 @@ export function createProjectMemoryToolHandlers(
       return runDoctor(rootDir, options.now === undefined ? {} : { now: options.now });
     },
     summarize_project_brief() {
-      return { ...readProjectBrief(rootDir), ...readAgentContext(rootDir,store), setup: readProjectSetupStatus(rootDir), globalRules: buildRulesCatalog(rootDir), ...optionalTrust(rootDir) };
+      return { ...readProjectBrief(rootDir), ...readAgentContext(rootDir,store), setup: readProjectSetupStatus(rootDir), ...buildRuleGuidance(rootDir), ...optionalTrust(rootDir) };
     },
     refresh_project_summary(input) {
       const refreshOptions: ProjectSummaryOperationOptions = {};

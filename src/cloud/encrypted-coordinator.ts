@@ -236,7 +236,9 @@ export async function encryptedCloudSync(root: string, keep?: "local" | "cloud" 
               await verifyReviewedHead();
               if(await measuredFingerprint()!==local.snapshot.fingerprint) throw new EncryptionError("conflict");
               // Unattended merges keep their pre-merge backup and wait for a person before a large deletion.
-              return applyCoreMerge(root,remote!.bundle,(mergeBase ?? ancestor)?.bundle,automatic ? { hold: automaticMergeHold, keepBackup: true } : {});
+              return applyCoreMerge(root,remote!.bundle,(mergeBase ?? ancestor)?.bundle,automatic ? {
+                hold: automaticMergeHold, keepBackup: true, ...(carried?.backup ? { previousBackup: carried.backup } : {})
+              } : {});
             });
           } catch (error) {
             if (!(error instanceof MergeHeldError)) throw error;
@@ -244,9 +246,10 @@ export async function encryptedCloudSync(root: string, keep?: "local" | "cloud" 
           }
           const changes = memoryChanges(result);
           // A redone merge reports both passes; the first backup is the one taken before any merge.
+          const backup = automatic ? result.backup : carried?.backup;
           mergeSummary = { at: new Date().toISOString(), automatic,
             adopted: changes.adopted + (carried?.adopted ?? 0), deleted: changes.deleted + (carried?.deleted ?? 0), flagged: changes.flagged + (carried?.flagged ?? 0),
-            ...(carried?.backup ?? result.backup ? { backup: carried?.backup ?? result.backup } : {}) };
+            ...(backup ? { backup } : {}) };
           carried = undefined;
           merged = automatic ? "automatic" : true; mergeBase = undefined; automatic = false;
           keep="local"; local=await measuredCapture(root,state.projectId,pin.revision,state.checkoutId,share);

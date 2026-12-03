@@ -8,7 +8,7 @@ import { activeForegroundIntent } from "../cloud/foreground.js";
 import { OperationDeferredError, type OperationOutcome } from "../cloud/outcome.js";
 import { isNetworkUnavailable } from "../cloud/network.js";
 import { openConfiguredMemoryStore } from "../storage/open-configured-store.js";
-import { atomicJson } from "../cloud/state.js";
+import { atomicJson, readJson } from "../cloud/state.js";
 import { join } from "node:path";
 import { defaultBranchMemoryLayer } from "../memory/branch.js";
 import { createAnthropicAwsExtractor } from "../extract/anthropic-aws.js";
@@ -93,6 +93,23 @@ export interface SyncRunResult {
   embeddings?: EmbeddingBuildResult | undefined;
   /** Watcher only: the pass found nothing new and left nothing queued, so the next one can wait. */
   idle?: boolean | undefined;
+}
+
+interface MaintenanceTimings {
+  waitMs: number;
+  holdMs: number;
+  dueCheckMs: number;
+  usageMs: number;
+  promotionMs: number;
+  invalidationsMs: number;
+  retentionMs: number;
+}
+
+function timeMaintenance<T>(timings: MaintenanceTimings | undefined, phase: keyof MaintenanceTimings, run: () => T): T {
+  if (!timings) return run();
+  const started = performance.now();
+  try { return run(); }
+  finally { timings[phase] = Math.round(performance.now() - started); }
 }
 
 export type SyncEmbeddingBuilder = typeof buildEmbeddings;
@@ -497,7 +514,10 @@ export async function syncWatchedProjectMemory(
   }
 
   const maintenanceStarted = performance.now();
+  const maintenance: MaintenanceTimings = { waitMs: 0, holdMs: 0, dueCheckMs: 0, usageMs: 0, promotionMs: 0, invalidationsMs: 0, retentionMs: 0 };
   await gated("Watcher maintenance commit", async () => {
+    const entered = performance.now();
+    maintenance.waitMs = Math.round(entered - maintenanceStarted);
     const store = openConfiguredMemoryStore(root);
     try {
       store.init();
@@ -505,9 +525,13 @@ export async function syncWatchedProjectMemory(
       result.memories.waiting = waitingExtractionJobs(store, config, sources);
       result.memories.skipped = result.memories.candidates === 0 && result.memories.promoted === 0;
       if (result.memories.pending > 0 && !result.memories.error && !result.memories.reason) result.memories.reason = "Memory extraction pending";
-      await finishSync(store, config, result, { ...options, deferEmbeddings: true, skipUnchangedMaintenance: true });
-    } finally { store.close(); }
+      await finishSync(store, config, result, { ...options, deferEmbeddings: true, skipUnchangedMaintenance: true }, maintenance);
+    } finally {
+      store.close();
+      maintenance.holdMs = Math.round(performance.now() - entered);
+    }
   });
+  const maintenanceCompletedAt = new Date().toISOString();
   maintenanceMs = performance.now() - maintenanceStarted;
 
   const embeddingStarted = performance.now();
@@ -552,13 +576,22 @@ export async function syncWatchedProjectMemory(
     const { scheduleRetrieval } = await import("../retrieval/worker.js");
     scheduleRetrieval(root);
   }
-  try { atomicJson(join(root, ".code-butler", "watcher-timing.json"), {
-    recordedAt: result.completedAt, totalMs: Math.round(performance.now() - started),
-    importMs: Math.round(importMs), modelMs: Math.round(modelMs), commitMs: Math.round(commitMs),
-    embeddingMs: Math.round(embeddingMs), preparationMs: Math.round(preparationMs),
-    extractionPrepMs: Math.round(extractionPrepMs), maintenanceMs: Math.round(maintenanceMs),
-    maintenanceSkipped: result.maintenanceSkipped === true, gateHoldMs: Math.round(gateHoldMs)
-  }); } catch { /* Diagnostics never mask sync results. */ }
+  try {
+    const path = join(root, ".code-butler", "watcher-timing.json");
+    const maintenanceSkipped = result.maintenanceSkipped === true;
+    let lastMaintenance: (MaintenanceTimings & { recordedAt: string }) | undefined;
+    if (maintenanceSkipped) {
+      try { lastMaintenance = readJson<{ lastMaintenance?: typeof lastMaintenance }>(path)?.lastMaintenance; }
+      catch { /* Older or unreadable diagnostics have no sample to carry forward. */ }
+    } else lastMaintenance = { ...maintenance, recordedAt: maintenanceCompletedAt };
+    atomicJson(path, {
+      recordedAt: result.completedAt, totalMs: Math.round(performance.now() - started),
+      importMs: Math.round(importMs), modelMs: Math.round(modelMs), commitMs: Math.round(commitMs),
+      embeddingMs: Math.round(embeddingMs), preparationMs: Math.round(preparationMs),
+      extractionPrepMs: Math.round(extractionPrepMs), maintenanceMs: Math.round(maintenanceMs),
+      maintenanceSkipped, maintenance, lastMaintenance, gateHoldMs: Math.round(gateHoldMs)
+    });
+  } catch { /* Diagnostics never mask sync results. */ }
   return result;
 }
 
@@ -704,13 +737,15 @@ async function finishSync(
   store: MemoryStore,
   config: ProjectConfig,
   result: SyncRunResult,
-  options: SyncProjectMemoryOptions
+  options: SyncProjectMemoryOptions,
+  maintenanceTimings?: MaintenanceTimings
 ): Promise<SyncRunResult> {
   // Runs after source ingestion has committed. A failure here must not roll that
   // back, so it becomes a warning and the next sync retries the same decisions.
-  const maintenance = options.skipUnchangedMaintenance ? checkMaintenancePass(store, config) : undefined;
+  const maintenance = options.skipUnchangedMaintenance
+    ? timeMaintenance(maintenanceTimings, "dueCheckMs", () => checkMaintenancePass(store, config)) : undefined;
   if (maintenance && !maintenance.due) result.maintenanceSkipped = true;
-  else runMaintenancePasses(store, config, result, options, maintenance?.inputs);
+  else runMaintenancePasses(store, config, result, options, maintenance?.inputs, maintenanceTimings);
   if (options.deferEmbeddings) {
     result.completedAt = new Date().toISOString();
     return result;
@@ -738,18 +773,21 @@ function runMaintenancePasses(
   config: ProjectConfig,
   result: SyncRunResult,
   options: SyncProjectMemoryOptions,
-  inputs: string | undefined
+  inputs: string | undefined,
+  timings?: MaintenanceTimings
 ): void {
   let failed = false;
   // Before promotion, whose expiry step reads both.
-  try { ingestMemoryUsage(store, store.paths.rootDir); } catch { /* Usage notes wait for the next sync. */ }
-  if (Object.values(result.sources).some((source) => source.imported > 0)) {
-    try { recordLocalActivityDay(store, result.startedAt); } catch { /* Best effort. */ }
-  }
+  timeMaintenance(timings, "usageMs", () => {
+    try { ingestMemoryUsage(store, store.paths.rootDir); } catch { /* Usage notes wait for the next sync. */ }
+    if (Object.values(result.sources).some((source) => source.imported > 0)) {
+      try { recordLocalActivityDay(store, result.startedAt); } catch { /* Best effort. */ }
+    }
+  });
   try {
-    result.promotions = runAutomaticPromotions(store, config, {
+    result.promotions = timeMaintenance(timings, "promotionMs", () => runAutomaticPromotions(store, config, {
       repoPath: config.sources.git.repoPath
-    }, options.actor ?? "system");
+    }, options.actor ?? "system"));
   } catch {
     failed = true;
     result.promotions = {
@@ -764,7 +802,7 @@ function runMaintenancePasses(
   }
   // After promotion, so a replacement promoted in this pass supersedes what it invalidated.
   try {
-    result.invalidations = applyPendingInvalidations(store);
+    result.invalidations = timeMaintenance(timings, "invalidationsMs", () => applyPendingInvalidations(store));
   } catch {
     failed = true;
     result.invalidations = { superseded: 0, dropped: 0, pending: 0, warnings: ["Pending invalidation pass failed"] };
@@ -772,9 +810,9 @@ function runMaintenancePasses(
   // After promotion, so knowledge that has earned core is shared before its
   // branch-local copy can age out.
   try {
-    result.retention = runLayerRetention(store, config, {
+    result.retention = timeMaintenance(timings, "retentionMs", () => runLayerRetention(store, config, {
       repoPath: config.sources.git.repoPath
-    }, options.actor ?? "system");
+    }, options.actor ?? "system"));
   } catch {
     failed = true;
     result.retention = { scanned: 0, archived: 0, skipped: 0, warnings: ["Layer retention pass failed"] };

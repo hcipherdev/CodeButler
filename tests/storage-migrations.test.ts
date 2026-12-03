@@ -1,5 +1,5 @@
 // Tests storage migrations, backup integrity, and memory schema upgrades.
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
@@ -32,7 +32,7 @@ describe("ordered storage migrations", () => {
     const store = openMemoryStore(rootDir);
     store.init();
 
-    expect(CURRENT_SCHEMA_VERSION).toBe(26);
+    expect(CURRENT_SCHEMA_VERSION).toBe(27);
     expect(store.db.prepare("pragma table_info(source_failures)").all()).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: "adapter" }),
@@ -114,7 +114,7 @@ describe("ordered storage migrations", () => {
       ])
     );
     const migrationOperations = store.listOperations({ operationType: "migration" });
-    expect(migrationOperations).toHaveLength(18);
+    expect(migrationOperations).toHaveLength(19);
     expect(migrationOperations).toEqual(expect.arrayContaining([
       expect.objectContaining({
         operationType: "migration",
@@ -466,7 +466,7 @@ describe("ordered storage migrations", () => {
     const store = openMemoryStore(rootDir);
     store.init();
 
-    expect(CURRENT_SCHEMA_VERSION).toBe(26);
+    expect(CURRENT_SCHEMA_VERSION).toBe(27);
     expect(store.db.prepare("select count(*) as count from sources").get()).toEqual(before.sources);
     expect(store.db.prepare("select count(*) as count from chunks").get()).toEqual(before.chunks);
     expect(store.db.prepare("select count(*) as count from memories").get()).toEqual(before.memories);
@@ -599,7 +599,7 @@ describe("ordered storage migrations", () => {
     db.close();
   });
 
-  it("retains only the newest two migration backups by default", () => {
+  it("retains only the newest migration backup and prunes the older backups' sidecars by default", () => {
     const rootDir = makeTempDir();
     tempDirs.push(rootDir);
     const dataDir = join(rootDir, ".code-butler");
@@ -612,14 +612,17 @@ describe("ordered storage migrations", () => {
       const backup = `${databasePath}.backup-2026-01-0${index + 1}T00-00-00-000Z.sqlite`;
       const placeholder = new DatabaseSync(backup);
       placeholder.close();
-      expect(existsSync(backup)).toBe(true);
+      utimesSync(backup, new Date("2026-01-01"), new Date("2026-01-01"));
+      for (const suffix of ["-wal", "-shm"]) writeFileSync(`${backup}${suffix}`, "old sidecar");
     }
 
     const store = openMemoryStore(rootDir);
     store.init();
     store.close();
 
-    expect(readdirSync(dataDir).filter((name) => name.startsWith("memory.sqlite.backup-"))).toHaveLength(2);
+    const backups = readdirSync(dataDir).filter((name) => name.startsWith("memory.sqlite.backup-"));
+    expect(backups).toHaveLength(1);
+    expect(backups[0]).toMatch(/\.sqlite$/);
   });
 
   it("uses an explicit migration backup retention override", () => {

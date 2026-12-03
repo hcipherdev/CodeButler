@@ -443,7 +443,7 @@ describe("MCP tool handlers", () => {
     store.close();
   });
 
-  it("registers and invokes 34 MCP tools with lifecycle and review validation", async () => {
+  it("registers and invokes 36 MCP tools with lifecycle and review validation", async () => {
     const rootDir = makeTempDir();
     tempDirs.push(rootDir);
     const store = openMemoryStore(rootDir);
@@ -486,7 +486,7 @@ describe("MCP tool handlers", () => {
       now: () => new Date("2026-07-12T16:05:00.000Z")
     });
 
-    expect(registrations).toHaveLength(34);
+    expect(registrations).toHaveLength(36);
     expect(registrations.map((registration) => registration.name)).toContain("update_memory_status");
     expect(registrations.map((registration) => registration.name)).toContain("update_memory_layer");
     expect(registrations.map((registration) => registration.name)).toContain("suggest_memory_layer_promotions");
@@ -607,7 +607,7 @@ describe("MCP tool handlers", () => {
   const docsArchitecturePath = join(process.cwd(), "docs", "public", "architecture.html");
 
   it.skipIf(!existsSync(rootArchitecturePath) && !existsSync(docsArchitecturePath))(
-    "keeps the architecture copies consistent with the complete 34-tool list", () => {
+    "keeps the architecture copies consistent with the complete 36-tool list", () => {
     const copies = [rootArchitecturePath, docsArchitecturePath]
       .filter((path) => existsSync(path))
       .map((path) => readFileSync(path, "utf8"));
@@ -618,9 +618,9 @@ describe("MCP tool handlers", () => {
     for (const copy of copies) {
       expect(copy).toBe(architecture);
     }
-    expect(architecture).toContain("MCP Tools (34)");
-    expect(architecture).toContain("34 exposed tools");
-    expect(toolNames).toHaveLength(34);
+    expect(architecture).toContain("MCP Tools (36)");
+    expect(architecture).toContain("36 exposed tools");
+    expect(toolNames).toHaveLength(36);
     expect([...toolNames].sort()).toEqual([
       "cleanup_temporary_memory",
       "current_project",
@@ -634,6 +634,7 @@ describe("MCP tool handlers", () => {
       "get_memory_history",
       "investigate_project_history",
       "list_source_failures",
+      "propose_project_rule",
       "read_memory_source",
       "read_project_handbook",
       "record_rule_attestation",
@@ -641,6 +642,7 @@ describe("MCP tool handlers", () => {
       "remember_project_memory",
       "resolve_branch_memory_triage",
       "resolve_memory_review",
+      "review_project_rules",
       "run_doctor",
       "search_project_memory",
       "search_temporary_memory",

@@ -460,6 +460,8 @@ export interface CoreMergeOptions {
   hold?: (summary: MergeDeletionSummary) => MergeHoldReason | undefined;
   /** Keep the pre-merge recovery backup after success, so an unattended merge can be undone. */
   keepBackup?: boolean;
+  /** The pre-merge copy from an earlier pass of the same merge. */
+  previousBackup?: string;
 }
 export function applyCoreMerge(root: string, remote: SnapshotBundle, ancestor?: SnapshotBundle, options: CoreMergeOptions = {}): MergeCoreResult & { backup?: string } {
   const state = stateDirectory(root);
@@ -474,7 +476,8 @@ export function applyCoreMerge(root: string, remote: SnapshotBundle, ancestor?: 
     const empty = new DatabaseSync(ancestorPath);
     try { initializeSchema(empty, ancestorPath, { backupRetention: 0, createBackup: false }); } finally { empty.close(); }
   }
-  const store = openConfiguredMemoryStore(root);
+  const config = loadProjectConfig(root);
+  const store = openConfiguredMemoryStore(root, config);
   const remoteDb = new DatabaseSync(remotePath, { readOnly: true });
   const ancestorDb = new DatabaseSync(ancestorPath, { readOnly: true });
   const backup = createRecoveryBackup(store.paths.databasePath, new Date());
@@ -512,8 +515,11 @@ export function applyCoreMerge(root: string, remote: SnapshotBundle, ancestor?: 
     adoptRemoteNarrative(root, remote);
     if (forgotten) { purgeRetrieval(root); invalidateHandbookExport(root); }
     if (!options.keepBackup) { removeRecoveryBackup(backup); return result; }
-    // The merge is committed; failing to rename or prune its backup only leaves the plain recovery copy.
-    try { return { ...result, backup: retainMergeBackup(store.paths.databasePath, backup) }; } catch { return { ...result, backup }; }
+    // The merge is committed; backup cleanup must not make it fail.
+    try {
+      const retained = retainMergeBackup(store.paths.databasePath, backup, config.retention!.artifacts.recoveryBackups.maxFiles, options.previousBackup);
+      return retained ? { ...result, backup: retained } : result;
+    } catch { return { ...result, backup }; }
   } catch (error) {
     // A held merge rolled back before writing; there is nothing to recover.
     if (error instanceof MergeHeldError) { removeRecoveryBackup(backup); throw error; }

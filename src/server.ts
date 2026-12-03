@@ -1,6 +1,7 @@
 import { binding, readJson } from "./cloud/state.js";
 import { withAiTrigger } from "./ai/usage.js";
-import { buildRulesCatalog, getApplicableRules, GLOBAL_RULES_INSTRUCTIONS } from "./rules/match.js";
+import { buildRuleGuidance, getApplicableRules, RULES_INSTRUCTIONS } from "./rules/match.js";
+import { inspectProjectRules, proposeProjectRule } from "./rules/project-rules.js";
 import { recordAttestation, type RecordAttestationInput } from "./rules/attestations.js";
 import { retrievalEnabled } from "./retrieval/paths.js";
 import { createPublishedMemoryServer } from "./retrieval/mcp.js";
@@ -190,15 +191,17 @@ export async function createProjectMemoryServer(
     }
     // Only programmatic inspection reads this handle, so it opens on first use rather than at startup.
     let inspectionStore: MemoryStore | undefined;
-    const server = new McpServer({ name: "project-memory", version: buildInfo.version }, { instructions: GLOBAL_RULES_INSTRUCTIONS });
+    const server = new McpServer({ name: "project-memory", version: buildInfo.version }, { instructions: RULES_INSTRUCTIONS });
     const handlers = new Proxy({} as ProjectMemoryToolHandlers, {
       get(_target, name) {
         if (name === "current_project") return () => track(() => readCurrentProjectInfo(rootDir, startupMetadata));
         if (name === "get_applicable_rules") return (input: import("./rules/match.js").RuleQuery) => track(() => getApplicableRules(rootDir, input));
+        if (name === "propose_project_rule") return (input: Parameters<typeof proposeProjectRule>[1]) => track(() => proposeProjectRule(rootDir, input));
+        if (name === "review_project_rules") return (input: Parameters<typeof inspectProjectRules>[1]) => track(() => inspectProjectRules(rootDir, input));
         if (name === "record_rule_attestation") return (input: RecordAttestationInput) => track(() => recordAttestation(input, { by: "agent", projectRoot: rootDir }));
         if (name === "summarize_project_brief") return () => track(() => {
           const trust = projectTrustInfo(rootDir);
-          return { ...readProjectBrief(rootDir), ...readAgentContext(rootDir), setup: readProjectSetupStatus(rootDir), globalRules: buildRulesCatalog(rootDir), ...(trust ? { trust } : {}) };
+          return { ...readProjectBrief(rootDir), ...readAgentContext(rootDir), setup: readProjectSetupStatus(rootDir), ...buildRuleGuidance(rootDir), ...(trust ? { trust } : {}) };
         });
         return (...args: unknown[]) => track(() => projectOperation(rootDir, async () => {
           const current = openConfiguredMemoryStore(rootDir);
@@ -238,7 +241,7 @@ export async function createProjectMemoryServer(
   const server = new McpServer({
     name: "project-memory",
     version: buildInfo.version
-  }, { instructions: GLOBAL_RULES_INSTRUCTIONS });
+  }, { instructions: RULES_INSTRUCTIONS });
   const handlers = new Proxy(createProjectMemoryToolHandlers(store, { rootDir, startupMetadata, clientInfo: options.clientInfo ?? (() => server.server.getClientVersion()) }), { get(target, name) {
     const handler = Reflect.get(target, name) as (...args: unknown[]) => unknown;
     return (...args: unknown[]) => track(() => handler(...args));
@@ -261,7 +264,7 @@ export async function createProjectMemoryServer(
  * current_project, so a globally registered server works from any launch folder.
  */
 export async function startServer(options: ProjectMemoryServerOptions = {}): Promise<void> {
-  const server = new McpServer({ name: "project-memory", version: buildInfo.version }, { instructions: `${GLOBAL_RULES_INSTRUCTIONS} ${PROJECT_BINDING_INSTRUCTIONS}` });
+  const server = new McpServer({ name: "project-memory", version: buildInfo.version }, { instructions: `${RULES_INSTRUCTIONS} ${PROJECT_BINDING_INSTRUCTIONS}` });
   const transport = new StdioServerTransport();
   const runtime = newRuntimeRecord("mcp", options.rootDir);
   let unregisterRuntime = registerRuntime(runtime);

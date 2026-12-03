@@ -12,10 +12,11 @@ import {
 import { basename, dirname, join } from "node:path";
 
 import { handleOwnerPid } from "../cloud/gate.js";
+import { removeDatabaseBackup } from "../storage/sqlite-files.js";
 import type { ArtifactRetentionConfig } from "../types.js";
 
 export type ArtifactMaintenanceAction = "remove" | "rotate";
-export type ArtifactMaintenanceCategory = "logs" | "projectSummaryBackups" | "handbookBackups" | "recoveryBackups" | "reconnectBackups" | "cloudHandles";
+export type ArtifactMaintenanceCategory = "logs" | "projectSummaryBackups" | "handbookBackups" | "recoveryBackups" | "backupSidecars" | "reconnectBackups" | "cloudHandles";
 
 export interface ArtifactMaintenanceItem {
   category: ArtifactMaintenanceCategory;
@@ -178,6 +179,21 @@ function inspectRecoveryBackups(
       bytes: statSync(backup).size
     });
   }
+
+  // Recognize only sidecars from timestamped Code Butler backups. Give in-flight
+  // backup operations the same grace period as recovery copies.
+  const sidecars = listFiles(dataDir, (name) =>
+    /^memory\.sqlite\.(?:backup|recovery(?:-merge)?)-\d{4}-\d{2}-\d{2}T[\d-]+Z(?:-[a-f\d-]+)?\.sqlite-(?:wal|shm)$/i.test(name)
+  );
+  result.scanned += sidecars.length;
+  for (const path of sidecars) {
+    const stat = statSync(path);
+    if (stat.mtimeMs > cutoff || existsSync(path.slice(0, -4))) continue;
+    result.items.push({
+      category: "backupSidecars", action: "remove", path,
+      reason: "SQLite backup no longer exists", bytes: stat.size
+    });
+  }
 }
 
 /** Local and cloud snapshot pairs written when a reviewed memory choice is applied. */
@@ -219,7 +235,9 @@ function applyMaintenance(result: ArtifactMaintenanceResult, config: Pick<Artifa
   const rotated = result.items.filter((item) => item.action === "rotate");
   for (const item of result.items.filter((candidate) => candidate.action === "remove")) {
     try {
-      rmSync(item.path, { force: true });
+      if (item.category === "backupSidecars" && existsSync(item.path.slice(0, -4))) continue;
+      if (item.category === "recoveryBackups") removeDatabaseBackup(item.path);
+      else rmSync(item.path, { force: true });
       result.removed += 1;
     } catch (error) {
       result.warnings.push(`Could not remove ${item.path}: ${messageFromError(error)}`);

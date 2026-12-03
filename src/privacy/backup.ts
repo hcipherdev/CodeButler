@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { removeDatabaseBackup, SQLITE_SIDECAR_SUFFIXES } from "../storage/sqlite-files.js";
 
 export interface BackupPurgeResult {
   removed: string[];
@@ -43,33 +44,36 @@ export function verifyDatabaseFile(path: string): void {
   }
 }
 
-export function removeRecoveryBackup(path: string): void {
-  unlinkDatabaseFile(path);
-}
+export { removeDatabaseBackup as removeRecoveryBackup };
 
 export function restoreRecoveryBackup(databasePath: string, backupPath: string): void {
   copyFileSync(backupPath, databasePath);
-  for (const suffix of ["-wal", "-shm"]) {
+  for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
     const sidecar = `${databasePath}${suffix}`;
     if (existsSync(sidecar)) unlinkSync(sidecar);
   }
   verifyDatabaseFile(databasePath);
 }
 
-/** Pre-merge copies kept after unattended merges; each is a full database, so only a few are kept. */
-const MERGE_BACKUPS_KEPT = 3;
 /**
- * Keeps a recovery backup taken before an automatic merge under a `recovery-merge-` name,
- * which privacy purges and artifact maintenance still match, and drops all but the newest
- * few: two active devices can merge many times before age-based maintenance would act.
+ * Cap pre-merge copies immediately because active devices can merge repeatedly before
+ * age-based maintenance runs. A retried merge reserves a slot for its original rollback copy.
  */
-export function retainMergeBackup(databasePath: string, backupPath: string): string {
-  const kept = `${databasePath}.recovery-merge-${basename(backupPath).slice(`${basename(databasePath)}.recovery-`.length)}`;
-  // Sidecars move with the file: a WAL holding pages must stay next to the database it belongs to.
-  for (const suffix of ["", "-wal", "-shm"]) if (existsSync(`${backupPath}${suffix}`)) renameSync(`${backupPath}${suffix}`, `${kept}${suffix}`);
+export function retainMergeBackup(databasePath: string, backupPath: string, maxFiles: number, previousBackup?: string): string | undefined {
   const prefix = `${basename(databasePath)}.recovery-merge-`;
-  for (const old of listDatabaseBackups(databasePath).filter(path => basename(path).startsWith(prefix)).slice(MERGE_BACKUPS_KEPT)) unlinkDatabaseFile(old);
-  return kept;
+  const previous = listDatabaseBackups(databasePath).filter(path => basename(path).startsWith(prefix));
+  const original = maxFiles > 0 ? previous.find(path => path === previousBackup) : undefined;
+  const slotsForOlderCopies = Math.max(0, maxFiles - (original ? 2 : 1));
+  for (const old of previous.filter(path => path !== original).slice(slotsForOlderCopies)) removeDatabaseBackup(old);
+  if (maxFiles === 0 || (original && maxFiles === 1)) {
+    removeDatabaseBackup(backupPath);
+    return original;
+  }
+
+  const kept = join(dirname(databasePath), prefix + basename(backupPath).slice(`${basename(databasePath)}.recovery-`.length));
+  // Sidecars move with the file: a WAL holding pages must stay next to the database it belongs to.
+  for (const suffix of ["", ...SQLITE_SIDECAR_SUFFIXES]) if (existsSync(`${backupPath}${suffix}`)) renameSync(`${backupPath}${suffix}`, `${kept}${suffix}`);
+  return original ?? kept;
 }
 
 export function listDatabaseBackups(databasePath: string): string[] {
@@ -91,7 +95,7 @@ export function purgeDatabaseBackups(databasePath: string, exclude: readonly str
   for (const path of listDatabaseBackups(databasePath)) {
     if (excluded.has(path)) continue;
     try {
-      unlinkDatabaseFile(path);
+      removeDatabaseBackup(path);
       result.removed.push(path);
     } catch (error) {
       result.failed.push({
@@ -101,12 +105,4 @@ export function purgeDatabaseBackups(databasePath: string, exclude: readonly str
     }
   }
   return result;
-}
-
-function unlinkDatabaseFile(path: string): void {
-  if (existsSync(path)) unlinkSync(path);
-  for (const suffix of ["-wal", "-shm"]) {
-    const sidecar = `${path}${suffix}`;
-    if (existsSync(sidecar)) unlinkSync(sidecar);
-  }
 }

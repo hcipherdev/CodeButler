@@ -42,8 +42,6 @@ import type { CommitRecord, MemorySearchResult, ProjectConfig } from "../types.j
 const SUMMARY_VERSION = 1;
 const SUMMARY_FORMAT = 2;
 const DAILY_REFRESH_MS = 24 * 60 * 60 * 1000;
-/** Memory-only changes keep the prose until it is this old; then the next refresh rewrites it. */
-const MEMORY_ONLY_PROSE_MAX_AGE_MS = 7 * DAILY_REFRESH_MS;
 const MAX_INVENTORY_ENTRIES = 200;
 const MAX_MANIFEST_FILES = 100;
 const MAX_MANIFEST_CONTENT_CHARS = 120_000;
@@ -98,6 +96,7 @@ export interface ProjectSummaryCodeContext {
 export interface ProjectSummaryGeneratorInput {
   projectRoot: string;
   fingerprint: string;
+  repositoryInputs?: ProjectSummaryRepositoryInputs;
   agentHints: ProjectSummaryAgentHint[];
   notes?: ProjectSummaryTextFile;
   codeContext: ProjectSummaryCodeContext;
@@ -123,6 +122,8 @@ export interface ProjectSummaryMeta {
   contentCommit?: string;
   /** What a generated narrative was built from, so later checks can say what changed since. */
   inputDigest?: ProjectSummaryInputDigest;
+  /** Repository inputs last applied to the narrative, independent of memory-driven file selection. */
+  repositoryInputs?: ProjectSummaryRepositoryInputs;
   /** The newest commit a generated narrative was built from; decides which of two devices' narratives is current. */
   basis?: ProjectSummaryBasis;
   /** When the memory sections were last re-rendered around unchanged prose; `lastGeneratedAt` still dates the prose. */
@@ -139,6 +140,18 @@ export interface ProjectSummaryInputDigest {
   /** Short hash per narrative memory, over the same fields the fingerprint uses. */
   memories: Record<string, string>;
   files: string;
+}
+
+interface ProjectSummaryRepositoryInputs {
+  commits: string[];
+  files: string;
+}
+
+interface ProjectSummaryRepositoryContext {
+  inputs: ProjectSummaryRepositoryInputs;
+  trackedPaths: ReadonlySet<string>;
+  commits: CommitRecord[];
+  inventory: string[];
 }
 
 /** Counted against the inputs the narrative was written from; `memories` and `files` are unknown without a digest. */
@@ -176,6 +189,7 @@ export interface ProjectSummaryStatus {
   /** When the text in the file was written: the adopted commit or edit, otherwise the generation. */
   writtenAt?: string;
   changesSince?: ProjectSummaryChanges;
+  memorySectionsPending?: boolean;
   /** Stale and not rewritten for a day, which the daily refresh would normally have done. */
   refreshRecommended: boolean;
 }
@@ -216,6 +230,7 @@ export interface ProjectSummaryOperationOptions {
 interface ProjectSummaryInputOptions {
   omitAgentHints?: boolean;
   projectState?: ProjectSummary;
+  scheduled?: boolean;
 }
 
 export interface ProjectSummaryInstalledResult extends ProjectSummaryRefreshResult {
@@ -242,31 +257,35 @@ export function getProjectSummaryStatus(
   rootDir: string,
   options: { store?: MemoryStore; config?: ProjectConfig; now?: () => Date; projectState?: ProjectSummary } = {}
 ): ProjectSummaryStatus {
-  const paths = projectSummaryPaths(rootDir);
-  const meta = readProjectSummaryMeta(rootDir);
+  const { summaryPath, metaPath } = projectSummaryPaths(rootDir);
+  const brief = readProjectBrief(rootDir);
+  const { meta, exists } = brief;
   const now = (options.now ?? (() => new Date()))();
-  let currentInput: ProjectSummaryGeneratorInput | undefined;
-  if (options.store && options.config) {
-    currentInput = collectProjectSummaryInputInternal(options.store, options.config, {
+  const { store, config } = options;
+  const currentInput = store && config
+    ? collectProjectSummaryInputInternal(store, config, {
       ...(options.projectState ? { projectState: options.projectState } : {})
-    });
-  }
-  const currentFingerprint = currentInput?.fingerprint;
-  const stale =
-    !existsSync(paths.summaryPath) ||
-    meta === undefined || meta.format !== SUMMARY_FORMAT ||
-    (currentFingerprint !== undefined && meta.fingerprint !== currentFingerprint);
-  const outputHash = existsSync(paths.summaryPath) ? hashFile(paths.summaryPath) : undefined;
-  const outputBaselineMissing = existsSync(paths.summaryPath) && meta?.outputContentHash === undefined;
+    })
+    : undefined;
+  const outputHash = exists ? hashFile(summaryPath) : undefined;
+  const outputBaselineMissing = exists && meta?.outputContentHash === undefined;
   // Adopted uncommitted edits stay protected; content adopted from a git commit may be replaced.
   const manualEditsDetected =
     outputHash !== undefined &&
     meta?.outputContentHash !== undefined &&
     (outputHash !== meta.outputContentHash || meta.contentSource === "edited");
+  const repositoryChanged = currentInput?.repositoryInputs !== undefined && repositoryInputsChanged(meta, currentInput.repositoryInputs);
+  const memorySectionsPending = Boolean(store && currentInput && meta?.format === SUMMARY_FORMAT &&
+    meta.contentSource === undefined && !manualEditsDetected && !outputBaselineMissing && !repositoryChanged &&
+    meta.fingerprint !== currentInput.fingerprint &&
+    hashBytes(Buffer.from(renderUpdatedSummary(store, currentInput, brief.summary))) !== outputHash);
+  const stale = !exists || !brief.summary.trim() || meta?.format !== SUMMARY_FORMAT ||
+    (currentInput !== undefined && (manualEditsDetected || outputBaselineMissing || meta.contentSource !== undefined)) ||
+    repositoryChanged || memorySectionsPending;
   const status: ProjectSummaryStatus = {
-    exists: existsSync(paths.summaryPath),
-    summaryPath: paths.summaryPath,
-    metaPath: paths.metaPath,
+    exists,
+    summaryPath,
+    metaPath,
     due: isSummaryRefreshDue(meta, now),
     stale,
     manualEditsDetected,
@@ -274,7 +293,8 @@ export function getProjectSummaryStatus(
     refreshRecommended: false
   };
   if (meta?.fingerprint !== undefined) status.fingerprint = meta.fingerprint;
-  if (currentFingerprint !== undefined) status.currentFingerprint = currentFingerprint;
+  if (currentInput !== undefined) status.currentFingerprint = currentInput.fingerprint;
+  if (memorySectionsPending) status.memorySectionsPending = true;
   if (meta?.lastGeneratedAt !== undefined) status.lastGeneratedAt = meta.lastGeneratedAt;
   if (meta?.lastCheckedAt !== undefined) status.lastCheckedAt = meta.lastCheckedAt;
   if (meta?.provider !== undefined) status.provider = meta.provider;
@@ -286,15 +306,17 @@ export function getProjectSummaryStatus(
   const writtenAt = status.contentUpdatedAt ?? meta?.lastGeneratedAt;
   if (writtenAt !== undefined) status.writtenAt = writtenAt;
   // The digest describes generated content only; adopted or edited text is dated, not diffed.
-  if (currentInput) status.changesSince = summaryChangesSince(currentInput, status.contentSource ? undefined : meta?.inputDigest, writtenAt);
+  if (currentInput) status.changesSince = summaryChangesSince(currentInput, status.contentSource ? undefined : meta, writtenAt);
   const writtenMs = Date.parse(writtenAt ?? "");
-  status.refreshRecommended = status.exists && stale && (!Number.isFinite(writtenMs) || now.getTime() - writtenMs >= DAILY_REFRESH_MS);
+  status.refreshRecommended = exists && stale && !memorySectionsPending &&
+    (!Number.isFinite(writtenMs) || now.getTime() - writtenMs >= DAILY_REFRESH_MS);
   return status;
 }
 
 /** Commits, narrative memories and project files that differ from what the narrative was written from. */
-function summaryChangesSince(input: ProjectSummaryGeneratorInput, digest: ProjectSummaryInputDigest | undefined, writtenAt: string | undefined): ProjectSummaryChanges {
+function summaryChangesSince(input: ProjectSummaryGeneratorInput, meta: ProjectSummaryMeta | undefined, writtenAt: string | undefined): ProjectSummaryChanges {
   const commits = input.codeContext.commits;
+  const digest = meta?.inputDigest;
   const capped = (count: number) => ({ commits: count, commitsCapped: count >= commits.length && commits.length >= SUMMARY_INPUT_COMMITS });
   if (!digest) {
     const since = Date.parse(writtenAt ?? "");
@@ -305,7 +327,7 @@ function summaryChangesSince(input: ProjectSummaryGeneratorInput, digest: Projec
   return {
     ...capped(commits.filter(commit => !known.has(commit.hash)).length),
     memories: [...ids].filter(id => digest.memories[id] !== current.memories[id]).length,
-    files: digest.files !== current.files
+    ...(meta.repositoryInputs && input.repositoryInputs ? { files: meta.repositoryInputs.files !== input.repositoryInputs.files } : {})
   };
 }
 
@@ -417,15 +439,32 @@ async function refreshProjectSummaryInternal(
   preflightProjectSummaryOutputs(rootDir);
   const paths = projectSummaryPaths(rootDir);
   const now = nowDate(options);
-  const input = collectProjectSummaryInputInternal(store, config, inputOptions);
+  const repository = collectProjectSummaryRepositoryContext(store, config, inputOptions);
   const existing = readProjectBrief(rootDir);
   const existingOutputHash = existing.exists ? hashFile(paths.summaryPath) : undefined;
+  const hasContent = Boolean(existing.summary.trim());
+  const scheduled = inputOptions.scheduled && !options.force;
+  if (scheduled && hasContent && existing.meta?.format === SUMMARY_FORMAT &&
+    existingOutputHash !== undefined && existingOutputHash === existing.meta.outputContentHash &&
+    existing.meta.contentSource !== "edited" && !repositoryInputsChanged(existing.meta, repository.inputs)) {
+    const meta = normalizeMeta({
+      ...existing.meta,
+      repositoryInputs: repository.inputs,
+      lastCheckedAt: now.toISOString()
+    });
+    const saved = writeProjectSummaryMeta(rootDir, meta, existingOutputHash);
+    return {
+      checked: true, generated: false, summaryPath: paths.summaryPath, fingerprint: meta.fingerprint,
+      ...(saved ? { meta } : { meta: existing.meta, skippedReason: "manual_edits_detected", manualEditsDetected: true })
+    };
+  }
+
+  const input = collectProjectSummaryInputInternal(store, config, inputOptions, repository);
   const contentChanged =
-    Boolean(existing.summary.trim()) &&
+    hasContent &&
     existingOutputHash !== undefined &&
     existing.meta?.outputContentHash !== undefined &&
     existingOutputHash !== existing.meta.outputContentHash;
-  const hasContent = Boolean(existing.summary.trim());
   const outputBaselineMissing = hasContent && existing.meta?.outputContentHash === undefined;
   // The file on disk wins: record unrecognized content as the new baseline before deciding whether it may be replaced.
   const unrecorded = contentChanged || (outputBaselineMissing && existing.meta?.fingerprint !== input.fingerprint);
@@ -446,22 +485,25 @@ async function refreshProjectSummaryInternal(
     };
   }
 
-  if (!options.force && existing.summary.trim() && existing.meta?.fingerprint === input.fingerprint && existing.meta.format === SUMMARY_FORMAT) {
+  if (!options.force && hasContent && baseline === existing.meta && existing.meta?.fingerprint === input.fingerprint &&
+    existing.meta.format === SUMMARY_FORMAT && !repositoryInputsChanged(existing.meta, repository.inputs)) {
     // Unchanged inputs are exactly what the narrative was built from, so an older meta gains its digest here.
     const meta = normalizeMeta({
       ...existing.meta,
       summaryPath: paths.summaryPath,
       ...(existingOutputHash ? { outputContentHash: existingOutputHash } : {}),
       lastCheckedAt: now.toISOString(),
-      ...(existing.meta.contentSource === undefined ? { inputDigest: summaryInputDigest(input), ...summaryBasis(input) } : {})
+      ...(existing.meta.contentSource === undefined
+        ? { inputDigest: summaryInputDigest(input), repositoryInputs: repository.inputs, ...summaryBasis(input) }
+        : {})
     });
-    writeProjectSummaryMeta(rootDir, meta);
+    const saved = writeProjectSummaryMeta(rootDir, meta, existingOutputHash);
     return {
       checked: true,
       generated: false,
       summaryPath: paths.summaryPath,
       fingerprint: input.fingerprint,
-      meta
+      ...(saved ? { meta } : { meta: existing.meta, skippedReason: "manual_edits_detected", manualEditsDetected: true })
     };
   }
 
@@ -494,28 +536,35 @@ async function refreshProjectSummaryInternal(
     ...(backupPath ? { backupPath } : {})
   });
 
-  // Memories alone moved: re-render the sections built from them and keep the prose, unless it is a week old.
   const digest = summaryInputDigest(input);
-  const proseWrittenMs = Date.parse(existing.meta?.lastGeneratedAt ?? "");
-  if (!options.force && hasContent && existingOutputHash !== undefined && existing.meta !== undefined &&
-    baseline === existing.meta && existing.meta.contentSource === undefined && existing.meta.format === SUMMARY_FORMAT &&
-    isMemoryOnlyChange(existing.meta.inputDigest, digest) &&
-    Number.isFinite(proseWrittenMs) && now.getTime() - proseWrittenMs < MEMORY_ONLY_PROSE_MAX_AGE_MS) {
-    const content = `${store.contentPolicy.text(assembleHumanSummary(input.codeContext.memories, existing.summary)).trim()}\n`;
+  if (scheduled && replacingCommitted && !repositoryInputsChanged(existing.meta ?? baseline, repository.inputs)) {
+    const meta = normalizeMeta({ ...baseline, repositoryInputs: repository.inputs, lastCheckedAt: now.toISOString() });
+    if (!writeProjectSummaryMeta(rootDir, meta, existingOutputHash)) return editedDuringRefresh();
+    return { checked: true, generated: false, summaryPath: paths.summaryPath, fingerprint: meta.fingerprint, meta };
+  }
+  if (!options.force && hasContent && existingOutputHash !== undefined && existing.meta?.format === SUMMARY_FORMAT &&
+    baseline === existing.meta && existing.meta.contentSource === undefined && !repositoryInputsChanged(existing.meta, repository.inputs)) {
+    const content = renderUpdatedSummary(store, input, existing.summary);
+    const outputContentHash = hashBytes(Buffer.from(content));
+    const changed = outputContentHash !== existingOutputHash;
     const meta = normalizeMeta({
       ...existing.meta,
       summaryPath: paths.summaryPath,
       fingerprint: input.fingerprint,
-      outputContentHash: hashBytes(Buffer.from(content)),
+      outputContentHash,
       lastCheckedAt: now.toISOString(),
       inputDigest: digest,
-      memorySectionsUpdatedAt: now.toISOString()
+      repositoryInputs: repository.inputs,
+      ...(changed ? { memorySectionsUpdatedAt: now.toISOString() } : {})
     });
-    if (!commitOutputs(content, meta, { exists: true, contentHash: existingOutputHash })) return editedDuringRefresh();
+    const committed = changed
+      ? commitOutputs(content, meta, { exists: true, contentHash: existingOutputHash })
+      : writeProjectSummaryMeta(rootDir, meta, existingOutputHash);
+    if (!committed) return editedDuringRefresh();
     return {
       checked: true,
-      generated: true,
-      memorySectionsOnly: true,
+      generated: changed,
+      ...(changed ? { memorySectionsOnly: true } : {}),
       summaryPath: paths.summaryPath,
       fingerprint: input.fingerprint,
       meta
@@ -570,6 +619,7 @@ async function refreshProjectSummaryInternal(
     lastGeneratedAt: generatedAt,
     lastCheckedAt: generatedAt,
     inputDigest: digest,
+    repositoryInputs: repository.inputs,
     ...summaryBasis(input)
   };
   if (generator.name !== undefined) metaInput.provider = generator.name;
@@ -612,7 +662,11 @@ export async function refreshProjectSummaryIfDue(
     if (meta !== undefined) result.meta = meta;
     return result;
   }
-  return refreshProjectSummary(store, config, options);
+  return refreshProjectSummaryInternal(store, config, options, { scheduled: true });
+}
+
+function renderUpdatedSummary(store: MemoryStore, input: ProjectSummaryGeneratorInput, summary: string): string {
+  return `${store.contentPolicy.text(assembleHumanSummary(input.codeContext.memories, summary)).trim()}\n`;
 }
 
 const SUMMARY_OUTPUT_PATHS = new Set([".code-butler/project-summary.md", ".code-butler/project-summary.meta.json"]);
@@ -639,24 +693,24 @@ export function collectProjectSummaryInput(
 function collectProjectSummaryInputInternal(
   store: MemoryStore,
   config: ProjectConfig,
-  options: ProjectSummaryInputOptions = {}
+  options: ProjectSummaryInputOptions = {},
+  repository = collectProjectSummaryRepositoryContext(store, config, options)
 ): ProjectSummaryGeneratorInput {
   const rootDir = projectRoot(config, store);
-  const trackedPaths = readTrackedPaths(rootDir);
+  const { trackedPaths, commits } = repository;
   const manifests = readTrackedManifestFiles(rootDir, discoverManifestPaths(trackedPaths), trackedPaths);
   const docs = readTrackedTextFiles(rootDir, DOC_PATHS, trackedPaths);
   const memories = selectSummaryMemories(store);
   // File selection can use other current memories without publishing their claims
   // in the project-wide decision and constraint sections.
   const codeMemories = store.listMemories({ lifecycleStatus: "current", layer: "all", owner: "self", qualityStatus: "all", limit: null });
-  const commits = findSummaryInputCommits(store);
   const agentHints = options.omitAgentHints ? [] : readAgentHints(rootDir, trackedPaths);
   const notes = readProjectSummaryNotes(rootDir);
   const codeContext: ProjectSummaryCodeContext = {
     manifests,
     docs,
     codeFiles: collectProjectSummaryCodeFiles(rootDir, { manifests, memories: codeMemories, commits }, trackedPaths),
-    inventory: listProjectSummarySafeTrackedPaths(rootDir, trackedPaths, MAX_INVENTORY_ENTRIES),
+    inventory: repository.inventory,
     memories,
     commits,
     projectState: options.projectState ?? store.getProjectSummary()
@@ -670,10 +724,36 @@ function collectProjectSummaryInputInternal(
   return {
     projectRoot: rootDir,
     fingerprint,
+    repositoryInputs: repository.inputs,
     agentHints,
     ...(notes ? { notes } : {}),
     codeContext
   };
+}
+
+function collectProjectSummaryRepositoryContext(
+  store: MemoryStore,
+  config: ProjectConfig,
+  options: ProjectSummaryInputOptions
+): ProjectSummaryRepositoryContext {
+  const rootDir = projectRoot(config, store);
+  const trackedPaths = readTrackedPaths(rootDir);
+  const commits = findSummaryInputCommits(store);
+  const manifests = readTrackedManifestFiles(rootDir, discoverManifestPaths(trackedPaths), trackedPaths, true);
+  const agentHints = options.omitAgentHints ? [] : readAgentHints(rootDir, trackedPaths, true);
+  const docs = readTrackedTextFiles(rootDir, DOC_PATHS, trackedPaths, true);
+  const notes = readProjectSummaryNotes(rootDir, true);
+  const codeFiles = collectProjectSummaryCodeFiles(rootDir, { manifests, commits, memories: [] }, trackedPaths, { normalizeLineEndings: true });
+  const inventory = listProjectSummarySafeTrackedPaths(rootDir, trackedPaths, MAX_INVENTORY_ENTRIES);
+  const files = shortHash({
+    agentHints: agentHints.map(file => [file.fileName, file.contentHash]),
+    docs: docs.map(file => [file.path, file.contentHash]),
+    manifests: manifests.map(file => [file.path, file.contentHash]),
+    notes: notes?.contentHash,
+    codeFiles: codeFiles.map(file => [file.path, file.contentHash]),
+    inventory
+  });
+  return { inputs: { commits: commits.map(commit => commit.hash), files }, trackedPaths, commits, inventory };
 }
 
 function projectSummaryPaths(rootDir: string): { dataDir: string; summaryPath: string; metaPath: string } {
@@ -685,7 +765,7 @@ function projectSummaryPaths(rootDir: string): { dataDir: string; summaryPath: s
   };
 }
 
-function readProjectSummaryNotes(rootDir: string): ProjectSummaryTextFile | undefined {
+function readProjectSummaryNotes(rootDir: string, normalizeLineEndings = false): ProjectSummaryTextFile | undefined {
   const rootRealPath = realpathSync(rootDir);
   const notesPath = join(rootRealPath, ".code-butler", "project-summary-notes.md");
   if (!existsSync(notesPath)) return undefined;
@@ -699,11 +779,12 @@ function readProjectSummaryNotes(rootDir: string): ProjectSummaryTextFile | unde
       const opened = fstatSync(descriptor);
       if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) return undefined;
       const bytes = readFileSync(descriptor);
-      const fullContent = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const fullContent = normalizeLineEndings ? decoded.replaceAll("\r\n", "\n") : decoded;
       return {
         path: ".code-butler/project-summary-notes.md",
         content: fullContent.slice(0, MAX_PROJECT_SUMMARY_FILE_CHARS),
-        contentHash: hashBytes(bytes),
+        contentHash: hashBytes(normalizeLineEndings ? Buffer.from(fullContent) : bytes),
         originalBytes: bytes.byteLength,
         truncated: fullContent.length > MAX_PROJECT_SUMMARY_FILE_CHARS
       };
@@ -842,11 +923,17 @@ function summaryContentOrigin(rootDir: string, summaryPath: string, now: Date): 
   return { contentSource: "edited", contentUpdatedAt: now.toISOString() };
 }
 
-function writeProjectSummaryMeta(rootDir: string, meta: ProjectSummaryMeta): void {
+function writeProjectSummaryMeta(rootDir: string, meta: ProjectSummaryMeta, expectedHash?: string): boolean {
   const paths = projectSummaryPaths(rootDir);
-  writeProjectSummaryOutputsAtomically(rootDir, [
-    { path: paths.metaPath, content: serializeProjectSummaryMeta(meta) }
-  ]);
+  try {
+    writeProjectSummaryOutputsAtomically(rootDir, [
+      { path: paths.metaPath, content: serializeProjectSummaryMeta(meta) }
+    ], {}, expectedHash === undefined ? undefined : { exists: true, contentHash: expectedHash });
+    return true;
+  } catch (error) {
+    if (!(error instanceof ConcurrentProjectSummaryEditError)) throw error;
+    return false;
+  }
 }
 
 export function serializeProjectSummaryMeta(meta: ProjectSummaryMeta): string {
@@ -947,6 +1034,9 @@ function writeProjectSummaryOutputsAtomically(
         options.summaryBeforeCommit?.(write.path);
         validateExpectedProjectSummaryOutput(write.path, expectedSummary);
       }
+      if (write.path === paths.metaPath && expectedSummary && !staged.has(paths.summaryPath)) {
+        validateExpectedProjectSummaryOutput(paths.summaryPath, expectedSummary);
+      }
       let rollbackPath: string | undefined;
       if (existsSync(write.path)) {
         rollbackPath = join(stagedDir, `.rollback-${index}`);
@@ -1036,6 +1126,11 @@ function normalizeMeta(input: Partial<ProjectSummaryMeta>): ProjectSummaryMeta {
   }
   if (typeof input.memorySectionsUpdatedAt === "string") meta.memorySectionsUpdatedAt = input.memorySectionsUpdatedAt;
   if (isInputDigest(input.inputDigest)) meta.inputDigest = input.inputDigest;
+  const repositoryInputs = input.repositoryInputs;
+  if (repositoryInputs && Array.isArray(repositoryInputs.commits) &&
+    repositoryInputs.commits.every(hash => typeof hash === "string") && /^[a-f0-9]{16}$/.test(repositoryInputs.files)) {
+    meta.repositoryInputs = repositoryInputs;
+  }
   const basis = input.basis as Partial<ProjectSummaryBasis> | null | undefined;
   if (basis && typeof basis.commit === "string" && typeof basis.committedAt === "string") meta.basis = { commit: basis.commit, committedAt: basis.committedAt };
   return meta;
@@ -1050,6 +1145,8 @@ function isInputDigest(value: unknown): value is ProjectSummaryInputDigest {
 
 function isSummaryRefreshDue(meta: ProjectSummaryMeta | undefined, now: Date): boolean {
   if (meta?.format !== SUMMARY_FORMAT || !meta.lastCheckedAt) return true;
+  // Establish the repository baseline on the first watcher pass after upgrading.
+  if (!meta.repositoryInputs && meta.outputContentHash && meta.contentSource === undefined) return true;
   const lastCheckedAt = Date.parse(meta.lastCheckedAt);
   if (!Number.isFinite(lastCheckedAt)) return true;
   return now.getTime() - lastCheckedAt >= DAILY_REFRESH_MS;
@@ -1312,7 +1409,8 @@ export function commitPreparedProjectSummary(
   const meta: ProjectSummaryMeta = {
     version: 1, format: SUMMARY_FORMAT, summaryPath: paths.summaryPath, fingerprint: input.fingerprint,
     outputContentHash: hashBytes(Buffer.from(content)), lastGeneratedAt: now,
-    lastCheckedAt: now, provider, inputDigest: summaryInputDigest(input), ...summaryBasis(input)
+    lastCheckedAt: now, provider, inputDigest: summaryInputDigest(input), ...summaryBasis(input),
+    ...(input.repositoryInputs ? { repositoryInputs: input.repositoryInputs } : {})
   };
   writeProjectSummaryOutputsAtomically(root, [
     { path: paths.summaryPath, content },
@@ -1335,10 +1433,10 @@ function projectRoot(config: ProjectConfig, store: MemoryStore): string {
   return config.sources.git.repoPath || store.paths.rootDir;
 }
 
-function readAgentHints(rootDir: string, trackedPaths: ReadonlySet<string>): ProjectSummaryAgentHint[] {
+function readAgentHints(rootDir: string, trackedPaths: ReadonlySet<string>, normalizeLineEndings = false): ProjectSummaryAgentHint[] {
   const hints: ProjectSummaryAgentHint[] = [];
   for (const fileName of AGENT_FILE_NAMES) {
-    const file = readProjectSummaryTrackedFile(rootDir, fileName, trackedPaths);
+    const file = readProjectSummaryTrackedFile(rootDir, fileName, trackedPaths, undefined, { normalizeLineEndings });
     if (!file || isGeneratedBootstrap(file.content)) continue;
     hints.push({
       fileName,
@@ -1363,11 +1461,12 @@ function isGeneratedBootstrap(content: string): boolean {
 function readTrackedTextFiles(
   rootDir: string,
   relativePaths: readonly string[],
-  trackedPaths: ReadonlySet<string>
+  trackedPaths: ReadonlySet<string>,
+  normalizeLineEndings = false
 ): ProjectSummaryTextFile[] {
   const files: ProjectSummaryTextFile[] = [];
   for (const relativePath of relativePaths) {
-    const file = readProjectSummaryTrackedFile(rootDir, relativePath, trackedPaths);
+    const file = readProjectSummaryTrackedFile(rootDir, relativePath, trackedPaths, undefined, { normalizeLineEndings });
     if (!file) continue;
     files.push({
       path: file.path,
@@ -1383,7 +1482,8 @@ function readTrackedTextFiles(
 function readTrackedManifestFiles(
   rootDir: string,
   relativePaths: readonly string[],
-  trackedPaths: ReadonlySet<string>
+  trackedPaths: ReadonlySet<string>,
+  normalizeLineEndings = false
 ): ProjectSummaryTextFile[] {
   const files: ProjectSummaryTextFile[] = [];
   let transmittedChars = 0;
@@ -1394,7 +1494,8 @@ function readTrackedManifestFiles(
       rootDir,
       relativePath,
       trackedPaths,
-      Math.min(MAX_PROJECT_SUMMARY_FILE_CHARS, remainingChars)
+      Math.min(MAX_PROJECT_SUMMARY_FILE_CHARS, remainingChars),
+      { normalizeLineEndings }
     );
     if (!file) continue;
     files.push({
@@ -1447,12 +1548,13 @@ function shortHash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
 }
 
-/** Same commits and files, different memories: the prose was written from everything that still matches. */
-function isMemoryOnlyChange(previous: ProjectSummaryInputDigest | undefined, current: ProjectSummaryInputDigest): boolean {
-  if (!previous || previous.files !== current.files || previous.commits.length !== current.commits.length ||
-    previous.commits.some((hash, index) => hash !== current.commits[index])) return false;
-  const ids = new Set([...Object.keys(previous.memories), ...Object.keys(current.memories)]);
-  return [...ids].some(id => previous.memories[id] !== current.memories[id]);
+function repositoryInputsChanged(meta: ProjectSummaryMeta | undefined, current: ProjectSummaryRepositoryInputs): boolean {
+  const previous = meta?.repositoryInputs;
+  if (previous && previous.files !== current.files) return true;
+  // The legacy files digest included memory-selected files, so only its commit list is comparable.
+  const commits = previous?.commits ?? meta?.inputDigest?.commits;
+  if (commits) return commits.length !== current.commits.length || commits.some((hash, index) => hash !== current.commits[index]);
+  return meta?.basis !== undefined && meta.basis.commit !== current.commits[0];
 }
 
 export function summaryInputDigest(input: Omit<ProjectSummaryGeneratorInput, "fingerprint">): ProjectSummaryInputDigest {

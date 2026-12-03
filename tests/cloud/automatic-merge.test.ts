@@ -66,13 +66,25 @@ describe("automatic merge hold", () => {
     expect(recoveryFiles(local)).toEqual([]);
   }, 60000);
 
-  it("applies a merge below the hold and keeps its pre-merge backup", async () => {
+  it("keeps one rollback copy after an automatic merge and preserves it when the merge is retried", async () => {
     const { local, ancestor, remote } = await cloudDeleted(25, 2);
+    const old = join(local, ".code-butler", "memory.sqlite.recovery-merge-2026-10-14T00-00-00-000Z-old.sqlite");
+    for (const suffix of ["", "-wal", "-shm"]) writeFileSync(`${old}${suffix}`, "old backup");
+
     const result = applyCoreMerge(local, remote, ancestor, { hold: automaticMergeHold, keepBackup: true });
+
     expect(memoryCount(local)).toBe(23);
     expect(result.backup).toMatch(/memory\.sqlite\.recovery-merge-/);
-    expect(recoveryFiles(local)).toEqual([result.backup!.split(/[\\/]/).at(-1)]);
-    expect(recoverySidecars(local).every(name => name.startsWith("memory.sqlite.recovery-merge-"))).toBe(true);
+    const kept = result.backup!.split(/[\\/]/).at(-1)!;
+    expect(recoveryFiles(local)).toEqual([kept]);
+    expect(recoverySidecars(local).every(name => name === `${kept}-wal` || name === `${kept}-shm`)).toBe(true);
+
+    const retried = applyCoreMerge(local, remote, ancestor, {
+      hold: automaticMergeHold, keepBackup: true, previousBackup: result.backup!
+    });
+    expect(retried.backup).toBe(result.backup);
+    expect(recoveryFiles(local)).toEqual([kept]);
+    expect(recoverySidecars(local).every(name => name === `${kept}-wal` || name === `${kept}-shm`)).toBe(true);
   }, 60000);
 });
 
@@ -89,15 +101,15 @@ it("treats temporary memories that differ only in checkout path as unchanged, an
   expect(withStore(local, store => (store.db.prepare("select project_id from temporary_memories").get() as { project_id: string }).project_id)).toBe(local);
 }, 60000);
 
-it("keeps only the newest three merge backups", () => {
+it("keeps the configured number of merge backups without pruning unrelated recovery backups", () => {
   const dir = temp(), database = join(dir, "memory.sqlite"), now = Date.now() / 1000;
   writeFileSync(join(dir, "memory.sqlite.recovery-unrelated.sqlite"), "");
   const kept = Array.from({ length: 5 }, (_, i) => {
     const backup = join(dir, `memory.sqlite.recovery-2026-10-14T0${i}-00-00-000Z-${randomUUID()}.sqlite`);
     writeFileSync(backup, ""); utimesSync(backup, now + i, now + i);
-    const path = retainMergeBackup(database, backup); utimesSync(path, now + i, now + i); return path;
+    return retainMergeBackup(database, backup, 2)!;
   });
   const names = readdirSync(dir);
   expect(names).toContain("memory.sqlite.recovery-unrelated.sqlite");
-  expect(names.filter(name => name.startsWith("memory.sqlite.recovery-merge-")).sort()).toEqual(kept.slice(2).map(path => path.split(/[\\/]/).at(-1)).sort());
+  expect(names.filter(name => name.startsWith("memory.sqlite.recovery-merge-")).sort()).toEqual(kept.slice(-2).map(path => path.split(/[\\/]/).at(-1)).sort());
 });

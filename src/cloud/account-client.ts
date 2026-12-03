@@ -236,15 +236,13 @@ export class AccountClient {
    * its last one, a few KB instead of the whole chain; every record is still verified, since the native helper
    * receives the full chain. A server that does not know the request, or no longer holds that record, sends all.
    */
-  private async vaultState(local: SecurityStatus | null): Promise<VaultState> {
+  async readVaultState(local: SecurityStatus | null): Promise<VaultState> {
     const last = local?.descriptor ? local.records.at(-1) : undefined;
-    if (!last) return this.request<VaultState>(`${this.vaultBase}/state`, "GET", undefined, false);
-    const update = await this.request<VaultState & { after?: number }>(
+    if (!local || !last) return this.request<VaultState>(`${this.vaultBase}/state`, "GET", undefined, false);
+    const { after, ...update } = await this.request<VaultState & { after?: number }>(
       `${this.vaultBase}/state?after=${last.record.sequence}&hash=${documentHash(last)}`, "GET", undefined, false);
-    const state = update.after === undefined ? { descriptor: update.descriptor, records: update.records } : (() => {
-      if (update.after !== last.record.sequence) throw new EncryptionError("verification-failed");
-      return { descriptor: update.descriptor, records: [...local!.records, ...update.records] };
-    })();
+    if (after !== undefined && after !== last.record.sequence) throw new EncryptionError("verification-failed");
+    const state = after === undefined ? update : { ...update, records: [...local.records, ...update.records] };
     this.assertCatalogCapable(state);
     return state;
   }
@@ -309,7 +307,7 @@ export class AccountClient {
       if (this.secretIdentity && error instanceof EncryptionError && error.state === "locked") return null;
       throw error;
     });
-    const state = await this.vaultState(local);
+    const state = await this.readVaultState(local);
     if ((!local || !local.descriptor) && this.secretIdentity && state.descriptor.rosterSource) {
       const anchor = AccountClient.forSecretVault(this.server, state.descriptor.rosterSource.vaultId);
       await anchor.refreshVault();
@@ -317,8 +315,10 @@ export class AccountClient {
         rosterDirectory: anchor.security.directory });
       local = await this.security.status();
     }
-    if (!local) throw new EncryptionError("enrollment-required");
-    if (!local.descriptor || documentHash(local.descriptor) !== documentHash(state.descriptor)) throw new EncryptionError("enrollment-required");
+    return this.acceptVaultState(local, state);
+  }
+  async acceptVaultState(local: SecurityStatus | null, state: VaultState): Promise<SecurityStatus> {
+    if (!local?.descriptor || documentHash(local.descriptor) !== documentHash(state.descriptor)) throw new EncryptionError("enrollment-required");
     if (local.staged && state.records.some(r => documentHash(r) === documentHash(local.staged))) await this.security.invoke("stage-commit", { commitment: documentHash(local.staged) });
     return this.security.invoke("accept", { records: state.records });
   }

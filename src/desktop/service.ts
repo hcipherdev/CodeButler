@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { rulesRequestSchemas, handleRulesDesktopRequest, StaleRuleError, type RulesDesktopDependencies } from "../rules/desktop.js";
+import { projectRulesDesktopSchemas, readProjectRules, resolveProjectRuleConflict, reviewProjectRule, saveProjectRule } from "../rules/project-rules.js";
 import { assertOrdinaryProject } from "../rules/identity.js";
 import { retrievalEnabled } from "../retrieval/paths.js";
 import { readPublishedMemories, readPublishedDetail, readPublishedSummary, withPublishedIndex } from "../retrieval/index.js";
@@ -94,6 +95,7 @@ import {
   type DesktopProjectInspection,
   type DesktopProjectList,
   type DesktopProjectOverview,
+  type DesktopProjectSyncStatus,
   type DesktopSourceCheck,
   type DesktopMemory,
   type DesktopRequest,
@@ -164,6 +166,7 @@ const requestSchema = z.discriminatedUnion("action", [
   z.object({version:z.literal(1),action:z.literal("memory.topic.membership"),root:rootSchema,topicId:z.string().min(1).max(256),memoryId:z.string().min(1).max(256),mode:z.enum(["include","exclude","default"])}).strict(),
   z.object({version:z.literal(1),action:z.literal("memory.export"),root:rootSchema,dryRun:z.boolean().optional(),force:z.boolean().optional()}).strict(),
   ...rulesRequestSchemas,
+  ...projectRulesDesktopSchemas,
   z.object({ version: z.literal(1), action: z.literal("account.status") }).strict(),
   z.object({ version: z.literal(1), action: z.literal("account.summary") }).strict(),
   z.object({ version: z.literal(1), action: z.literal("account.logout") }).strict(),
@@ -236,6 +239,7 @@ const requestSchema = z.discriminatedUnion("action", [
   z.object({ version: z.literal(1), action: z.literal("cloud.sync.review"), root: rootSchema }).strict(),
   z.object({ version: z.literal(1), action: z.literal("cloud.sync.resolve"), root: rootSchema, choice: z.enum(["local", "cloud", "merge"]), confirmed: z.boolean().optional(), review: z.object({ projectId: z.string().uuid(), localFingerprint: z.string().regex(/^[a-f0-9]{64}$/), remote: z.object({ revision: z.number().int().positive(), commitment: z.string().regex(/^[a-f0-9]{64}$/) }).strict(), canMerge: z.boolean(), firstConnection: z.boolean().optional(), localSummary: z.object({ memories: z.number().int().nonnegative(), candidates: z.number().int().nonnegative(), sources: z.number().int().nonnegative() }).strict().optional(), cloudSummary: z.object({ memories: z.number().int().nonnegative(), candidates: z.number().int().nonnegative(), sources: z.number().int().nonnegative() }).strict().optional() }).strict() }).strict(),
   z.object({ version: z.literal(1), action: z.literal("project.operation.status"), root: rootSchema }).strict(),
+  z.object({ version: z.literal(1), action: z.literal("project.sync.view-status"), root: rootSchema }).strict(),
   z.object({ version: z.literal(1), action: z.literal("project.operation.release-intent"), root: rootSchema, intentId: intentIdSchema }).strict(),
   z.object({ version: z.literal(1), action: z.literal("project.summary.refresh"), root: rootSchema, force: z.boolean().optional() }).strict(),
   z.object({
@@ -387,6 +391,16 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
         return result;
       }
       catch (error) { throw new DesktopServiceError(error instanceof StaleRuleError ? "stale-rule" : "invalid-request", error instanceof Error ? error.message : "Global rules operation failed"); }
+    case "project.rules.list":
+    case "project.rules.save":
+    case "project.rules.review":
+    case "project.rules.resolve": {
+      const { root } = requireRegisteredProject(request.root);
+      if (request.action === "project.rules.list") return readProjectRules(root);
+      if (request.action === "project.rules.save") return await saveProjectRule(root, request.input);
+      if (request.action === "project.rules.review") return await reviewProjectRule(root, request.input);
+      return await resolveProjectRuleConflict(root, request.input);
+    }
     case "projects.list":
       return listProjects(options);
     case "settings.general.read":
@@ -484,14 +498,19 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
       const project = requireRegisteredProject(request.root);
       return cloudStatusForProject(project);
     }
+    case "project.sync.view-status": {
+      const project = requireRegisteredProject(request.root);
+      const descriptor = desktopProject(project);
+      if (!descriptor.available) throw new DesktopServiceError("not-found", "Code Butler’s project data is unavailable.");
+      const cloud = cloudStatusForProject(project);
+      return {
+        project: descriptor, cloud, ...projectSyncOperation(project.root), checkedAt: new Date().toISOString()
+      } satisfies DesktopProjectSyncStatus;
+    }
     case "project.operation.status": {
       const root = requireRegisteredProject(request.root).root;
-      // Uploads hold only the checkout's cloud gate, so fall back to it when the project gate is free.
-      const cloudOperation = readProjectOperationStatus(stateDirectory(root));
-      const operation = readProjectOperationStatus(root) ?? cloudOperation;
-      if (!operation) return {};
-      const progress = cloudOperation ? readSyncProgress(root) : undefined;
-      return { operation: progress ? { ...operation, progress } : operation };
+      const { operation } = projectSyncOperation(root);
+      return operation ? { operation } : {};
     }
     case "project.operation.release-intent":
       releaseForegroundIntent(requireRegisteredProject(request.root).root, request.intentId);
@@ -660,20 +679,31 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
     }
     case "cloud.connection.repair": {
       if (request.confirmed !== true) throw new DesktopServiceError("confirmation-required", "Review and select the intended saved connection first.");
-      const project = requireRegisteredProject(request.root), intent = beginForegroundIntent(project.root);
+      const project = requireRegisteredProject(request.root);
+      assertSyncActionIdle(project.root);
+      const intent = beginForegroundIntent(project.root);
       try {
         await withProjectGate(project.root, () => migrateCheckout(project.root, { key: request.key, fingerprint: request.fingerprint }), { name: "Restore saved checkout connection" });
         const state = binding(project.root);
         if (state) recordWatchedCloudConnection(project.root, state);
         if (state?.enabled) requestAutomaticSync(project.root);
         return cloudStatusForProject(project, state);
-      } catch (error) { throw new DesktopServiceError("stale-review", error instanceof Error ? error.message : "Reload the connection repair review."); }
+      } catch (error) {
+        if (error instanceof OperationDeferredError) throw error;
+        throw new DesktopServiceError("stale-review", error instanceof Error ? error.message : "Reload the connection repair review.");
+      }
       finally { intent.release(); }
     }
-    case "cloud.sync.review": return reviewProjectConflict(requireRegisteredProject(request.root).root);
+    case "cloud.sync.review": {
+      const { root } = requireRegisteredProject(request.root);
+      assertSyncActionIdle(root);
+      return reviewProjectConflict(root);
+    }
     case "cloud.project.link": case "cloud.project.make-portable": case "cloud.project.separate": case "cloud.sync.resolve": {
       if (request.confirmed !== true) throw new DesktopServiceError("confirmation-required", "Choose and confirm the connection action first.");
-      const project = requireRegisteredProject(request.root), intent = beginForegroundIntent(project.root);
+      const project = requireRegisteredProject(request.root);
+      assertSyncActionIdle(project.root);
+      const intent = beginForegroundIntent(project.root);
       try {
         if (request.action === "cloud.project.separate") return await separateProjectIdentity(project.root);
         if (request.action === "cloud.sync.resolve") return cloudStatusForProject(project, await resolveProjectConflict(project.root, request.choice, request.review));
@@ -681,12 +711,17 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
           ? await connectCloudProject(project.root, { projectId: request.projectId, approveRemote: request.approveRemote ?? false, ...(!binding(project.root) ? { enabled: true } : {}), ...(request.confirmation ? { confirmation: request.confirmation } : {}) })
           : await makeProjectPortable(project.root, request.approveRemote);
         return cloudStatusForProject(project, cloud);
-      } catch (error) { throw new DesktopServiceError(error instanceof Error && /changed since the review/.test(error.message) ? "stale-review" : "invalid-request", error instanceof Error ? error.message : "Cloud connection could not be updated."); }
+      } catch (error) {
+        if (error instanceof OperationDeferredError) throw error;
+        throw new DesktopServiceError(error instanceof Error && /changed since the review/.test(error.message) ? "stale-review" : "invalid-request", error instanceof Error ? error.message : "Cloud connection could not be updated.");
+      }
       finally { intent.release(); }
     }
     case "cloud.sync.set-enabled": {
       if (request.confirmed !== true) throw new DesktopServiceError("confirmation-required", "Confirm the cloud sync change first.");
-      const project = requireRegisteredProject(request.root), intent = beginForegroundIntent(project.root);
+      const project = requireRegisteredProject(request.root);
+      assertSyncActionIdle(project.root);
+      const intent = beginForegroundIntent(project.root);
       try {
         if (!request.enabled) pauseAutomaticConnection(project.root);
         const cloud = await (options.setCloudSyncEnabled ?? setEncryptedCloudSyncEnabled)(project.root, request.enabled, {
@@ -697,15 +732,22 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
         });
         return cloudStatusForProject(project, cloud);
       } catch (error) {
+        if (error instanceof OperationDeferredError) throw error;
         throw new DesktopServiceError("invalid-request", error instanceof Error ? error.message : "Cloud sync could not be updated.");
       }
       finally { intent.release(); }
     }
     case "secrets.sync.status": return secretsSyncStatus(requireRegisteredProject(request.root).root);
-    case "secrets.sync.now": return encryptedSecretsSync(requireRegisteredProject(request.root).root);
+    case "secrets.sync.now": {
+      const { root } = requireRegisteredProject(request.root);
+      assertSyncActionIdle(root, "local");
+      return encryptedSecretsSync(root);
+    }
     case "secrets.sync.set-enabled": {
       if (request.confirmed !== true) throw new DesktopServiceError("confirmation-required", "Confirm the secrets sync change first.");
-      return setSecretsSyncEnabled(requireRegisteredProject(request.root).root, request.enabled);
+      const { root } = requireRegisteredProject(request.root);
+      assertSyncActionIdle(root, "local");
+      return setSecretsSyncEnabled(root, request.enabled);
     }
     case "secrets.sync.link": {
       if (request.confirmed !== true) throw new DesktopServiceError("confirmation-required", "Confirm the project link first.");
@@ -713,7 +755,9 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
     }
     case "secrets.sync.resolve": {
       if (request.confirmed !== true) throw new DesktopServiceError("confirmation-required", "Confirm the secret file conflict choice first.");
-      return resolveSecretsConflict(requireRegisteredProject(request.root).root, request.path, request.choice);
+      const { root } = requireRegisteredProject(request.root);
+      assertSyncActionIdle(root, "local");
+      return resolveSecretsConflict(root, request.path, request.choice);
     }
     case "secrets.recovery.prepare": return prepareSecretsRecovery(requireRegisteredProject(request.root).root, request.filePath);
     case "secrets.recovery.confirm": return confirmSecretsRecovery(requireRegisteredProject(request.root).root, request.filePath, request.code);
@@ -995,6 +1039,23 @@ function cloudStatusForProject(project: WatchedProject & { lastRun?: DesktopProj
   return desktopCloudStatus(cloud, sync, deferredReason, failedReason);
 }
 
+function projectSyncOperation(root: string): Pick<DesktopProjectSyncStatus, "operation" | "localBusy"> {
+  // Uploads can hold only the checkout gate. A different local owner takes precedence.
+  const local = readProjectOperationStatus(root);
+  const cloud = readProjectOperationStatus(stateDirectory(root));
+  const operation = local ?? cloud;
+  if (!operation) return { localBusy: false };
+  const progress = operation.pid === cloud?.pid ? readSyncProgress(root) : undefined;
+  const currentProgress = progress && (!cloud?.startedAt || progress.updatedAt >= cloud.startedAt) ? progress : undefined;
+  return { localBusy: !!local, operation: currentProgress ? { ...operation, progress: currentProgress } : operation };
+}
+
+function assertSyncActionIdle(root: string, scope: "both" | "local" = "both"): void {
+  if (readProjectOperationStatus(root) || (scope === "both" && readProjectOperationStatus(stateDirectory(root)))) {
+    throw new OperationDeferredError("Another local Butler operation is active");
+  }
+}
+
 function requireRegisteredProject(root: string, allowUnavailable = false): WatchedProject & { lastRun?: DesktopProject["lastRun"]; lastCloudRun?: DesktopProject["lastCloudRun"] } {
   let canonical: string;
   try {
@@ -1003,7 +1064,7 @@ function requireRegisteredProject(root: string, allowUnavailable = false): Watch
     if (!allowUnavailable) throw new DesktopServiceError("not-found", "The project folder is unavailable.");
     canonical = resolve(root);
   }
-  const project = globalWatchStatus().projects.find(candidate => {
+  const project = listWatchedProjectStatuses().find(candidate => {
     try { return canonicalRoot(candidate.root) === canonical; } catch { return resolve(candidate.root) === canonical; }
   });
   if (!project) throw new DesktopServiceError("not-registered", "Add the project to Code Butler before opening it.");
@@ -1151,7 +1212,7 @@ async function refreshProjectNarrative(
         const config = loadProjectConfig(project.root);
         importNewGitCommits(store, config);
         const status = getProjectSummaryStatus(project.root, { store, config });
-        if (!status.stale) {
+        if (!force && !status.stale) {
           return {
             checked: false,
             generated: false,

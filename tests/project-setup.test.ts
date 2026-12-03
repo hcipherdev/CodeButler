@@ -21,6 +21,7 @@ import { openConfiguredMemoryStore } from "../src/storage/open-configured-store.
 import { rememberProjectMemory } from "../src/memory/remember.js";
 import { makeTempDir, cleanupTempDir } from "./helpers/temp.js";
 import { serializeRule } from "../src/rules/format.js";
+import { reviewProjectRule } from "../src/rules/project-rules.js";
 
 describe("automatic project setup", () => {
   let directory: string;
@@ -277,11 +278,34 @@ describe("automatic project setup", () => {
       expect(JSON.parse((brief.content as { text: string }[])[0]!.text).summary).toContain("Check the project issue tracker and current work for open questions.");
       expect(JSON.parse((brief.content as { text: string }[])[0]!.text).globalRules.catalog.rules).toMatchObject([{ id: "debug" }]);
       const tools = await client.listTools();
-      expect(tools.tools.filter(tool => tool.name.includes("rule")).map(tool => [tool.name, tool.annotations?.readOnlyHint])).toEqual([["get_applicable_rules", true], ["record_rule_attestation", false]]);
+      expect(tools.tools.filter(tool => tool.name.includes("rule")).map(tool => [tool.name, tool.annotations?.readOnlyHint])).toEqual([
+        ["get_applicable_rules", true], ["record_rule_attestation", false], ["propose_project_rule", false], ["review_project_rules", true]
+      ]);
       const match = await client.callTool({ name: "get_applicable_rules", arguments: { actions: ["create_doc"] } });
       expect(JSON.parse((match.content as { text: string }[])[0]!.text).rules).toMatchObject([{ id: "debug", body: "Store debug notes in docs/debug/." }]);
       const other = await client.callTool({ name: "get_applicable_rules", arguments: { actions: ["run_tests"] } });
       expect(JSON.parse((other.content as { text: string }[])[0]!.text).rules).toEqual([]);
+      const call = async (name: string, args: Record<string, unknown> = {}) => {
+        const response = await client.callTool({ name, arguments: args });
+        expect(response.isError, JSON.stringify(response.content)).not.toBe(true);
+        return JSON.parse((response.content as { text: string }[])[0]!.text);
+      };
+      const rule = { title: "Project convention", body: "Run the formatter." };
+      const pending = await call("propose_project_rule", { operation: "add", rule });
+      expect(pending).toMatchObject({ status: "pending" });
+      expect(await call("review_project_rules", { proposalId: pending.proposalId })).toMatchObject({ proposal: { rule, status: "pending" } });
+      expect((await call("get_applicable_rules", { scope: "project" })).rules).toEqual([]);
+      const approved = await reviewProjectRule(root, { proposalId: pending.proposalId, outcome: "approve" });
+      expect((await call("summarize_project_brief")).projectRules.core.rules).toMatchObject([{ ...rule, scope: "project" }]);
+      const replacement = { ...rule, body: "Run the formatter after editing desktop files.", core: false, triggers: { paths: ["desktop/**"] } };
+      const edit = await call("propose_project_rule", {
+        operation: "edit", ruleId: pending.ruleId, expectedRevision: approved.approvedRevision, rule: replacement
+      });
+      expect((await call("get_applicable_rules", { scope: "project" })).rules).toMatchObject([rule]);
+      await reviewProjectRule(root, { proposalId: edit.proposalId, outcome: "approve" });
+      expect((await call("get_applicable_rules", { scope: "project" })).rules).toEqual([]);
+      expect((await call("get_applicable_rules", { paths: ["desktop/settings.ts"] })).rules)
+        .toMatchObject([{ body: replacement.body, scope: "project", matchedBy: ["path:desktop/**"] }]);
       expect(existsSync(join(rulesDirectory, "../memory.sqlite"))).toBe(false);
     } finally { await client.close(); }
   }, 120_000);

@@ -1,10 +1,11 @@
-// Tests desktop enrollment status and recovery guidance for passkey management errors.
+// Tests Desktop Account Center vault and enrollment status, and passkey error guidance.
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { accountSummary } from "../../src/desktop/account.js";
 import { handleDesktopRequest } from "../../src/desktop/service.js";
 import { AccountClient } from "../../src/cloud/account-client.js";
 import { EncryptionError } from "../../src/cloud/crypto-helper.js";
+import { documentHash } from "../../src/cloud/identity-protocol.js";
 import { NativeSecurity } from "../../src/cloud/native-security.js";
 import { atomicJson } from "../../src/cloud/state.js";
 import { cleanupTempDir, makeTempDir } from "../helpers/temp.js";
@@ -34,6 +35,51 @@ it("offers first-computer setup only when the server confirms no vault exists", 
 it("identifies an existing vault as requiring enrollment on a fresh computer", async () => {
   vi.spyOn(AccountClient.prototype, "request").mockResolvedValue({ descriptor: { vaultId: "existing-vault" } });
   expect(await accountSummary()).toMatchObject({ signedIn: true, verified: true, device: "not-enrolled" });
+});
+
+function enrolledVault() {
+  const descriptor = { vaultId: "2c1cc57d-219d-430d-b769-787b268ab229", accountId: "account" };
+  const localRecord = { record: { sequence: 3, projects: {} } };
+  const newerRecord = { record: { sequence: 4, projects: {} } };
+  const local = { descriptor, device: { id: "local-device" }, records: [localRecord], recoveryReady: true };
+  const invoke = vi.fn(async (_operation: string, _input?: object) => ({ accountId: "account" }));
+  vi.mocked(NativeSecurity.forServer).mockReturnValue({ invoke, status: async () => local } as unknown as NativeSecurity);
+  const request = vi.spyOn(AccountClient.prototype, "request").mockResolvedValueOnce({ descriptor, records: [newerRecord], after: 3 });
+  return { request, invoke, localRecord, newerRecord };
+}
+
+it("updates an enrolled vault incrementally before loading counts and storage", async () => {
+  const { request, invoke, localRecord, newerRecord } = enrolledVault();
+  request.mockResolvedValueOnce({ projectCount: 0, deviceCount: 1, usedBytes: 0, limitBytes: 100 });
+
+  expect(await accountSummary()).toMatchObject({ signedIn: true, connection: "online", verified: true, device: "enrolled", projectCount: 0, usedBytes: 0 });
+  expect(request.mock.calls.map(([path]) => path)).toEqual([
+    `/v2/vault/state?after=3&hash=${documentHash(localRecord)}`,
+    "/v2/vault/summary"
+  ]);
+  expect(invoke).toHaveBeenCalledWith("accept", { records: [localRecord, newerRecord] });
+});
+
+it("keeps a verified device connected when project and storage totals time out", async () => {
+  const { request } = enrolledVault();
+  request.mockRejectedValueOnce(new Error("Cloud request timed out"));
+
+  const result = await accountSummary();
+  expect(result).toMatchObject({ signedIn: true, connection: "online", verified: true, device: "enrolled" });
+  expect(result).not.toHaveProperty("projectCount");
+  expect(result).not.toHaveProperty("usedBytes");
+});
+
+it("looks up the restore method when a previously enrolled device is revoked", async () => {
+  const { request, invoke } = enrolledVault();
+  invoke.mockImplementation(async operation => {
+    if (operation === "accept") throw new EncryptionError("revoked");
+    return { accountId: "account" };
+  });
+  request.mockResolvedValueOnce({ recoveryKit: { version: 1, ciphertext: "encrypted-backup" } });
+
+  expect(await accountSummary()).toMatchObject({ connection: "online", verified: true, device: "revoked", cloudRecovery: true });
+  expect(request).toHaveBeenLastCalledWith("/v2/vault/recovery-kit", "GET", undefined, false);
 });
 
 it.each([

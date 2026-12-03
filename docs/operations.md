@@ -4,7 +4,7 @@
 
 Run `code-butler doctor --json` to inspect SQLite health, schema and pending migrations, the latest migration backup, audit completeness, transaction recovery state, and embedding coverage.
 
-Ordered migrations create a consistent `node:sqlite` backup before protected upgrades. Ordinary migration retention keeps the newest two migration backups by default and can be changed with `retention.migrationBackups`.
+Ordered migrations create a consistent `node:sqlite` backup before protected upgrades. After a successful upgrade, Code Butler keeps the newest migration backup by default. Change the count with `retention.migrationBackups`.
 
 Privacy scrub, deletion, applied pruning, and confirmed non-empty import use separate recovery backups. A failure reports the exact retained path. Explicit `--purge-backups` removes migration and recovery copies; ordinary migration pruning never claims that explicitly deleted content has been securely purged.
 
@@ -15,7 +15,7 @@ Source retention is disabled by default:
 ```json
 {
   "retention": {
-    "migrationBackups": 2,
+    "migrationBackups": 1,
     "sources": {
       "git": { "maxAgeDays": null },
       "codex": { "maxAgeDays": null },
@@ -273,7 +273,7 @@ and removes a file only when it is provably replaceable.
     "artifacts": {
       "logs": { "maxBytes": 5242880, "maxFiles": 3 },
       "projectSummaryBackups": { "maxFiles": 5 },
-      "recoveryBackups": { "maxFiles": 5, "minAgeDays": 7 },
+      "recoveryBackups": { "maxFiles": 1, "minAgeDays": 2 },
       "cloudHandles": { "reapStale": true }
     }
   }
@@ -286,8 +286,10 @@ and removes a file only when it is provably replaceable.
 - `backups/project-summary/*.md` is pruned to the newest `projectSummaryBackups.maxFiles`
   after a successful summary refresh.
 - `memory.sqlite.recovery-*.sqlite` is pruned to the newest `recoveryBackups.maxFiles`
-  and only among backups older than `recoveryBackups.minAgeDays`, so a fresh recovery
-  copy is never removed.
+  among backups at least `recoveryBackups.minAgeDays` old. Automatic cloud merges
+  apply the same count to their pre-merge copies immediately.
+- Pruning a SQLite backup removes its `-wal` and `-shm` sidecars. Maintenance
+  also removes orphaned sidecars from timestamped backups after the same grace period.
 - `.cloud-handles/*.json` and `.cloud-owner-*` files are reaped only when the recorded
   PID is not alive.
 

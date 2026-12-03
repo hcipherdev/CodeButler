@@ -152,12 +152,14 @@ export interface ProjectSummaryCodeFileInput {
 
 export interface ProjectSummaryReadOptions {
   beforeOpen?: (absolutePath: string) => void;
+  normalizeLineEndings?: boolean;
 }
 
 export function collectProjectSummaryCodeFiles(
   rootDir: string,
   input: ProjectSummaryCodeFileInput,
-  trackedPaths: ReadonlySet<string> = readTrackedPaths(rootDir)
+  trackedPaths: ReadonlySet<string> = readTrackedPaths(rootDir),
+  options: ProjectSummaryReadOptions = {}
 ): ProjectSummaryCodeFile[] {
   const candidates = new Map<string, ProjectSummaryCodeSelectionReason>();
 
@@ -190,7 +192,8 @@ export function collectProjectSummaryCodeFiles(
       rootDir,
       path,
       trackedPaths,
-      Math.min(MAX_PROJECT_SUMMARY_FILE_CHARS, remainingChars)
+      Math.min(MAX_PROJECT_SUMMARY_FILE_CHARS, remainingChars),
+      options
     );
     if (!file) continue;
     selected.push({ ...file, selectionReason });
@@ -259,7 +262,7 @@ export function readProjectSummaryTrackedFile(
       ) {
         return undefined;
       }
-      return scanProjectSummaryDescriptor(path, descriptor, maxChars);
+      return scanProjectSummaryDescriptor(path, descriptor, maxChars, options.normalizeLineEndings === true);
     } finally {
       closeSync(descriptor);
     }
@@ -271,7 +274,8 @@ export function readProjectSummaryTrackedFile(
 function scanProjectSummaryDescriptor(
   path: string,
   descriptor: number,
-  maxChars: number
+  maxChars: number,
+  normalizeLineEndings: boolean
 ): ProjectSummaryTrackedTextFile | undefined {
   const retainedLimit = Math.min(
     MAX_PROJECT_SUMMARY_ANALYSIS_CHARS,
@@ -286,15 +290,30 @@ function scanProjectSummaryDescriptor(
   let totalChars = 0;
   let content = "";
   let secretOverlap = "";
+  let pendingCarriageReturn = "";
 
   const processText = (decoded: string): boolean => {
-    totalChars += decoded.length;
-    if (content.length < retainedLimit) {
-      content += decoded.slice(0, retainedLimit - content.length);
-    }
     const secretWindow = `${secretOverlap}${decoded}`;
     if (hasSensitiveContent(path, secretWindow)) return false;
     secretOverlap = secretWindow.slice(-PROJECT_SUMMARY_SECRET_OVERLAP_CHARS);
+    return true;
+  };
+  const retainText = (text: string): void => {
+    totalChars += text.length;
+    if (content.length < retainedLimit) content += text.slice(0, retainedLimit - content.length);
+  };
+  const readText = (decoded: string, final = false): boolean => {
+    if (!processText(decoded)) return false;
+    if (!normalizeLineEndings) {
+      retainText(decoded);
+      return true;
+    }
+    let text = pendingCarriageReturn + decoded;
+    pendingCarriageReturn = !final && text.endsWith("\r") ? "\r" : "";
+    if (pendingCarriageReturn) text = text.slice(0, -1);
+    text = text.replaceAll("\r\n", "\n");
+    hash.update(text);
+    retainText(text);
     return true;
   };
 
@@ -303,16 +322,16 @@ function scanProjectSummaryDescriptor(
     if (bytesRead === 0) break;
     const bytes = chunk.subarray(0, bytesRead);
     originalBytes += bytesRead;
-    hash.update(bytes);
+    if (!normalizeLineEndings) hash.update(bytes);
     if (bytes.includes(0)) return undefined;
     if (binarySampleLength < BINARY_SAMPLE_BYTES) {
       const sampleBytes = Math.min(bytesRead, BINARY_SAMPLE_BYTES - binarySampleLength);
       bytes.copy(binarySample, binarySampleLength, 0, sampleBytes);
       binarySampleLength += sampleBytes;
     }
-    if (!processText(decoder.decode(bytes, { stream: true }))) return undefined;
+    if (!readText(decoder.decode(bytes, { stream: true }))) return undefined;
   }
-  if (!processText(decoder.decode())) return undefined;
+  if (!readText(decoder.decode(), true)) return undefined;
   if (isBinarySample(binarySample.subarray(0, binarySampleLength))) return undefined;
   return {
     path,

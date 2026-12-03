@@ -66,7 +66,8 @@ const MERGE_TABLES: ReadonlyArray<readonly [string, readonly string[]]> = [
   ["relations", ["id"]],
   ["temporary_memories", ["id"]],
   ["temporary_memory_links", ["id"]]
-  ,["memory_events", ["id"]], ["memory_topics", ["id"]], ["memory_topic_links", ["id"]], ["memory_usage", ["id"]]
+  ,["memory_events", ["id"]], ["memory_topics", ["id"]], ["memory_topic_links", ["id"]], ["memory_usage", ["id"]],
+  ["project_rule_events", ["id"]]
 ];
 /**
  * Secondary uniqueness keys. Two devices that independently record the same fact derive
@@ -429,6 +430,7 @@ function tableColumns(db: DatabaseSync, table: string): string[] {
 
 function readRows(db: DatabaseSync, table: string, key: readonly string[], columns: readonly string[]): Map<string, Row> {
   const rows = new Map<string, Row>();
+  if (table === "project_rule_events" && !tableColumns(db, table).length) return rows;
   const scoped = LAYERED_TABLES.has(table) && columns.includes("layer");
   const sql = `select ${columns.map(quote).join(", ")} from ${quote(table)}${scoped ? " where layer = 'core'" : ""}`;
   for (const row of db.prepare(sql).all() as Row[]) {

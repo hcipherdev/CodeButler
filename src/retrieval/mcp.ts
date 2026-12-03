@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { buildRulesCatalog, getApplicableRules, GLOBAL_RULES_INSTRUCTIONS } from "../rules/match.js";
+import { buildRuleGuidance, getApplicableRules, RULES_INSTRUCTIONS } from "../rules/match.js";
+import { inspectProjectRules, proposeProjectRule, projectRuleChangeSchema } from "../rules/project-rules.js";
 import { recordAttestation, type RecordAttestationInput } from "../rules/attestations.js";
 import { startCloudScheduler, type cloudSync } from "../cloud/client.js";
 import { registerProjectMemoryHandlers, readCurrentProjectInfo, type ProjectMemoryToolHandlers } from "../mcp/tools.js";
@@ -19,7 +20,7 @@ import { assertMcpProjectAvailable, automaticProjectInitializationEnabled } from
 export async function createPublishedMemoryServer(root: string, options: ProjectMemoryServerOptions): Promise<ProjectMemoryServer> {
     assertMcpProjectAvailable(root, options.autoInit);
     (await import("../rules/identity.js")).assertOrdinaryProject(root);
-    const server = new McpServer({ name: "project-memory", version: "1.0.0" }, { instructions: GLOBAL_RULES_INSTRUCTIONS });
+    const server = new McpServer({ name: "project-memory", version: "1.0.0" }, { instructions: RULES_INSTRUCTIONS });
     let closing = false;
     let inspectionStore: MemoryStore | undefined;
     const pending = new Set<Promise<unknown>>();
@@ -37,9 +38,11 @@ export async function createPublishedMemoryServer(root: string, options: Project
             throw new Error("MCP server is shutting down");
         if (name === "current_project") return readCurrentProjectInfo(root, options.startupMetadata);
         if (name === "get_applicable_rules") return getApplicableRules(root, input);
+        if (name === "propose_project_rule") return proposeProjectRule(root, projectRuleChangeSchema.parse(input));
+        if (name === "review_project_rules") return inspectProjectRules(root, input);
         if (name === "record_rule_attestation") return recordAttestation(input as RecordAttestationInput, { by: "agent", projectRoot: root });
         if (name === "summarize_project_brief")
-            return { ...readProjectBrief(root), ...readAgentContext(root), setup: readProjectSetupStatus(root), globalRules: buildRulesCatalog(root) };
+            return { ...readProjectBrief(root), ...readAgentContext(root), setup: readProjectSetupStatus(root), ...buildRuleGuidance(root) };
         scheduleRetrieval(root);
         if(["get_memory_history","read_project_handbook","summarize_memory_movement"].includes(name))return withPublishedIndex(root,(db,p)=>{
             if(p.format!==3)throw new Error("Memory index is preparing; retry shortly");

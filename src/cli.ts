@@ -1051,6 +1051,7 @@ function usage(): string {
   return [
     "Usage:",
     "  code-butler rules path|list|show <id>|match|conflicts|resolve <id>|attestations|attest <id>|revoke <id>|sync status|enable|disable|now",
+    "  code-butler rules project list|review [proposal-id or rule-id] [--project-root <path>]",
     "  code-butler ai chatgpt login|logout|status [--connection <id>] [--no-browser]",
     "  code-butler clients status [--json]                 # Claude Code and Codex connections, with a real MCP start check",
     "  code-butler clients connect <claude|codex>          # register the installed code-butler command globally",

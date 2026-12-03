@@ -25,6 +25,7 @@ export type DesktopRequest =
   | {version:1;action:"memory.topic.membership";root:string;topicId:string;memoryId:string;mode:"include"|"exclude"|"default"}
   | {version:1;action:"memory.export";root:string;dryRun?:boolean;force?:boolean}
   | import("../rules/desktop.js").RulesDesktopRequest
+  | import("../rules/project-rules.js").ProjectRulesDesktopRequest
   | { version: 1; action: "account.status" | "account.summary" | "account.logout" | "account.bootstrap" | "account.enrollment.poll" | "account.devices" | "account.secrets.review" }
   | { version: 1; action: "account.capabilities"; server: string }
   | { version: 1; action: "account.challenge"; server: string; email: string; purpose: "register" | "login" | "reset"; humanCode?: string; humanVerifier?: string }
@@ -94,6 +95,7 @@ export type DesktopRequest =
   | { version: 1; action: "cloud.sync.review"; root: string }
   | { version: 1; action: "cloud.sync.resolve"; root: string; choice: "local" | "cloud" | "merge"; review: import("../cloud/encrypted-coordinator.js").SyncReview; confirmed?: boolean }
   | { version: 1; action: "project.operation.status"; root: string }
+  | { version: 1; action: "project.sync.view-status"; root: string }
   | { version: 1; action: "project.operation.release-intent"; root: string; intentId: string }
   | { version: 1; action: "project.summary.refresh"; root: string; force?: boolean }
   | { version: 1; action: "memory.search"; root: string; query: string; qualityStatus?: MemoryQualityStatus | "all"; offset?: number; limit?: number }
@@ -223,6 +225,14 @@ export interface DesktopProjectOverviewPreview {
   narrative: { exists: boolean; summary: string };
 }
 
+export interface DesktopProjectSyncStatus {
+  project: DesktopProject;
+  cloud: DesktopCloudStatus;
+  checkedAt: string;
+  localBusy: boolean;
+  operation?: ProjectOperationStatus & { progress?: SyncProgress };
+}
+
 export interface DesktopProjectOverview {
   project: DesktopProject;
   narrative: {
@@ -257,6 +267,9 @@ export type DesktopResult =
   | ReturnType<typeof import("../memory/topics.js").setTopicMembership>
   | ReturnType<typeof import("../memory/export.js").exportMemoryHandbook>
   | import("../rules/desktop.js").RulesDesktopResult
+  | import("../rules/project-rules.js").ProjectRuleState
+  | import("../rules/project-rules.js").ProjectRuleRevision
+  | import("../rules/project-rules.js").ProjectRuleProposal
   | DesktopAccountStatus
   | { registrationEnabled: boolean; passwordEnabled: boolean; passkeyEnabled: boolean; humanCheck: "turnstile" | null }
   | { challengeId: string; expiresAt: number }
@@ -290,6 +303,7 @@ export type DesktopResult =
   | DesktopProject
   | DesktopProjectOverview
   | DesktopProjectOverviewPreview
+  | DesktopProjectSyncStatus
   | { status: ProjectSummaryStatus }
   | import("../config.js").PendingProjectSettings
   | DesktopProjectSources

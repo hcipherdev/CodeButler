@@ -1,3 +1,4 @@
+// Tests the desktop rule drafting requests and response validation in src/rules/assistance.ts.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -60,6 +61,23 @@ describe("explicit unsaved rule drafting", () => {
     expect(rulesDesktopList().rules).toHaveLength(1);
     expect(rulesDesktopList().rules[0]).toMatchObject({ severity: "must", core: true });
     await expect(handleDesktopRequest({ version: 1, action: "rules.create", expectedRevision: before.revision, input: output().draft })).rejects.toMatchObject({ code: "stale-rule" });
+  });
+  it("drafts for the selected project and leaves saving to the user", async () => {
+    const home = temp(); vi.stubEnv("CODE_BUTLER_HOME", home);
+    const value = output();
+    value.draft.core = false;
+    value.draft.triggers.paths = ["desktop/**"];
+    const model = provider(value);
+    const request = { version: 1, action: "rules.draft", scope: "project", description: "Use clear names in desktop files." };
+    await expect(handleDesktopRequest(request, { ruleDraftProvider: () => model })).resolves.toMatchObject(value);
+    expect(model.request.mock.calls[0]![0]).toMatchObject({
+      payload: { description: request.description },
+      system: expect.stringContaining("coding rule for the selected project")
+    });
+    expect(readdirSync(home)).toEqual([]);
+    value.draft.applies.markers = ["package.json"];
+    value.scopeEvidence.markers = "desktop files";
+    await expect(handleDesktopRequest(request, { ruleDraftProvider: () => provider(value) })).rejects.toThrow("cannot include project markers");
   });
   it("normalizes inactive triggers and preserves the model's user-language text", async () => {
     const value = output(); value.draft.title = "清晰的命名"; value.draft.body = "使用清晰的名称。"; value.draft.triggers.keywords = ["names"];
