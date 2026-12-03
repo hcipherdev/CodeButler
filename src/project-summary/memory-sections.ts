@@ -2,7 +2,12 @@ import type { MemoryStore } from "../storage/store.js";
 import type { MemorySearchResult } from "../types.js";
 import { assessClaim } from "../memory/statement.js";
 import { presentMemory, presentMemoryMarkdown } from "../memory/presentation.js";
-export function selectSummaryMemories(store: MemoryStore): MemorySearchResult[] {
+export interface SummaryMemoryReader extends Pick<MemoryStore, "readMemorySearchResultsByIds"> {
+    listMemories(input?: Parameters<MemoryStore["listMemories"]>[0]):
+        Array<Pick<MemorySearchResult, "id" | "type" | "summary" | "statement" | "dedupeKey" | "relatedFiles">>;
+}
+
+export function selectSummaryMemories(store: SummaryMemoryReader): MemorySearchResult[] {
     const ids = store.listMemories({ layer: "core", lifecycleStatus: "current", qualityStatus: "active", limit: null })
         .filter(memory => (memory.type === "decision" || memory.type === "constraint") && assessClaim(memory) === "meaningful")
         .map(memory => memory.id);

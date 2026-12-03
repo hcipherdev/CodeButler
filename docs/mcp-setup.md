@@ -131,7 +131,7 @@ standard Git for Windows installation; `CODE_BUTLER_GIT` can specify another exe
 
 ## MCP Tools
 
-The MCP server exposes 34 tools. `tests/docs/mcp-tool-docs.test.ts` keeps this list in step with the registered tools.
+The MCP server exposes 36 tools. `tests/docs/mcp-tool-docs.test.ts` keeps this list in step with the registered tools.
 
 Project, sync and health:
 

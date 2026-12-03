@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { rememberProjectMemory } from "../src/memory/remember.js";
+import { CURRENT_SCHEMA_VERSION } from "../src/storage/migrations.js";
 import { openConfiguredMemoryStore } from "../src/storage/open-configured-store.js";
 import { ensureSharedChangeTriggers, readSharedChangeSignal } from "../src/storage/shared-changes.js";
 import type { MemoryStore } from "../src/storage/store.js";
@@ -44,7 +45,7 @@ describe("shared change counter", () => {
   }));
 
   it("reports no signal for a database without the counter, so callers fall back", () => withStore(store => {
-    expect(readSharedChangeSignal(store.db)).toMatch(/^shared:\d+:26$/);
+    expect(readSharedChangeSignal(store.db)).toBe(`shared:${writes(store)}:${CURRENT_SCHEMA_VERSION}`);
     store.db.exec("delete from cloud_change_counter");
     expect(readSharedChangeSignal(store.db)).toBeUndefined();
   }));

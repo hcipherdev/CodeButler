@@ -5,6 +5,7 @@ import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlit
 import { join, basename } from "node:path";
 import type { MemorySearchResult, SearchResult } from "../types.js";
 import type { MemoryStore } from "../storage/store.js";
+import { createStorageContentPolicy } from "../storage/content-policy.js";
 import type { MemorySearchInput } from "../search/service.js";
 import { withApplicability } from "../memory/scope.js";
 import { matchesLayerFilter } from "../memory/layer.js";
@@ -15,6 +16,7 @@ import { measured } from "./metrics.js";
 import { resolveEvidenceCitations, resolveFileCitation, buildTrustSummary } from "../evidence/citations.js";
 import { getProjectSummaryStatus, type ProjectSummaryStatus } from "../project-summary/service.js";
 import { loadProjectConfig } from "../config.js";
+import { createRedactionPolicy } from "../privacy/policy.js";
 import { memoryContentText } from "../memory/statement.js";
 import { presentMemory, sharingLabel } from "../memory/presentation.js";
 import { readMemoryKnowledge } from "../memory/knowledge.js";
@@ -66,15 +68,29 @@ export function publicationPrivacyMatches(root: string, p: Publication): boolean
     return p.privacyPolicy ? p.privacyPolicy === retrievalPrivacyPolicy(root) : p.policy === retrievalPolicy(root, 2, 1) || p.policy === retrievalPolicy(root, undefined, 1);
 }
 function publishedSummaryStatus(root: string, db: DatabaseSync, summary: ReturnType<MemoryStore["getProjectSummary"]>, commits: ReturnType<MemoryStore["findCommits"]>): ProjectSummaryStatus {
-    const projected = { paths: { rootDir: root }, findCommits: () => commits,
-        listMemories: (input: { layer?: string; qualityStatus?: string } = {}) =>
-            (db.prepare("select payload from records where category='promoted' and lifecycle='current' and peer=0").all() as Array<{payload:string}>)
-                .map(r => JSON.parse(r.payload) as MemorySearchResult)
-                .filter(m => (input.layer !== "core" || m.layer === "core") && (input.qualityStatus !== "active" || m.qualityStatus === "active"))
-        ,readMemorySearchResultsByIds: (ids: string[]) => ids.flatMap(id => { const row = db.prepare("select payload from records where category='promoted' and id=?").get(id) as {payload:string}|undefined; return row ? [JSON.parse(row.payload)] : []; })
-    } as unknown as MemoryStore;
     try {
-        return getProjectSummaryStatus(root, { store: projected, config: loadProjectConfig(root), projectState: summary });
+        const config = loadProjectConfig(root);
+        return getProjectSummaryStatus(root, {
+            config,
+            store: {
+                paths: { rootDir: root },
+                contentPolicy: createStorageContentPolicy(createRedactionPolicy(config.privacy)),
+                findCommits: () => commits,
+                getProjectSummary: () => summary,
+                listMemories: (input = {}) =>
+                    (db.prepare("select payload from records where category='promoted' and lifecycle='current' and peer=0").all() as Array<{ payload: string }>)
+                        .map(row => JSON.parse(row.payload) as MemorySearchResult)
+                        .filter(memory => (input.layer !== "core" || memory.layer === "core") &&
+                            (input.qualityStatus !== "active" || memory.qualityStatus === "active")),
+                readMemorySearchResultsByIds: ids => {
+                    const byId = db.prepare("select payload from records where category='promoted' and id=?");
+                    return ids.flatMap(id => {
+                        const row = byId.get(id) as { payload: string } | undefined;
+                        return row ? [JSON.parse(row.payload) as MemorySearchResult] : [];
+                    });
+                }
+            }
+        });
     }
     catch {
         return getProjectSummaryStatus(root);

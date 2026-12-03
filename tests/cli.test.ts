@@ -39,6 +39,7 @@ describe("CLI", () => {
 
     expect(lines.join("\n").split("\n").filter((line) => line.startsWith("  code-butler "))).toEqual([
       "  code-butler rules path|list|show <id>|match|conflicts|resolve <id>|attestations|attest <id>|revoke <id>|sync status|enable|disable|now",
+      "  code-butler rules project list|review [proposal-id or rule-id] [--project-root <path>]",
       "  code-butler ai chatgpt login|logout|status [--connection <id>] [--no-browser]",
       "  code-butler clients status [--json]                 # Claude Code and Codex connections, with a real MCP start check",
       "  code-butler clients connect <claude|codex>          # register the installed code-butler command globally",
@@ -721,8 +722,9 @@ describe("CLI", () => {
     // Emptied in place, not renamed: the watcher's service manager keeps the file open.
     expect(readFileSync(join(dataDir, "logs", "watch.out.log"), "utf8")).toBe("");
     expect(readdirSync(join(dataDir, "backups", "project-summary")).filter((name) => name.endsWith(".md"))).toHaveLength(5);
-    // The default keeps the newest two recovery backups older than two days.
-    expect(readdirSync(dataDir).filter((name) => name.startsWith("memory.sqlite.recovery-"))).toHaveLength(2);
+    // The default keeps the newest recovery backup among those old enough to prune.
+    expect(readdirSync(dataDir).filter((name) => name.startsWith("memory.sqlite.recovery-")))
+      .toEqual(["memory.sqlite.recovery-2026-06-06T00-00-00-000Z-test.sqlite"]);
     expect(existsSync(join(dataDir, ".cloud-owner-test"))).toBe(false);
   });
 

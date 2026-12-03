@@ -204,10 +204,12 @@ function editProjectRuleProposal({ rule }: ProjectRuleProposal) {
   const path = join(directory, "rule.json");
   try {
     writeFileSync(path, JSON.stringify(initial, null, 2) + "\n", { mode: 0o600 });
+    // The editor is interactive and must be visible to the reviewer.
+    const editorOptions = { stdio: "inherit", windowsHide: false } as const;
     // On POSIX, allow editor options such as "code --wait". Pass the file as a separate shell argument.
     const result = windows
-      ? spawnSync(editor, [path], { stdio: "inherit" })
-      : spawnSync("/bin/sh", ["-c", 'exec ' + editor + ' "$1"', "code-butler-editor", path], { stdio: "inherit" });
+      ? spawnSync(editor, [path], editorOptions)
+      : spawnSync("/bin/sh", ["-c", 'exec ' + editor + ' "$1"', "code-butler-editor", path], editorOptions);
     if (result.error || result.status !== 0) throw new Error("The editor did not exit successfully. Check VISUAL or EDITOR and try again.");
     let edited: unknown;
     try { edited = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, "")); }

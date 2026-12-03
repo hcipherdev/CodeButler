@@ -1,4 +1,4 @@
-import { assembleHumanSummary, selectSummaryMemories } from "./memory-sections.js";
+import { assembleHumanSummary, selectSummaryMemories, type SummaryMemoryReader } from "./memory-sections.js";
 import { GLOBAL_RULES_INSTRUCTIONS, LEGACY_GLOBAL_RULES_INSTRUCTIONS } from "../rules/match.js";
 import { atomicWrite } from "../cloud/state.js";
 import type { ProjectSetupStatus } from "../project-setup.js";
@@ -233,6 +233,10 @@ interface ProjectSummaryInputOptions {
   scheduled?: boolean;
 }
 
+type ProjectSummaryStore = SummaryMemoryReader & Pick<MemoryStore, "contentPolicy" | "findCommits" | "getProjectSummary"> & {
+  paths: Pick<MemoryStore["paths"], "rootDir">;
+};
+
 export interface ProjectSummaryInstalledResult extends ProjectSummaryRefreshResult {
   agentFiles: string[];
   backupDir?: string;
@@ -255,7 +259,7 @@ export function readProjectBrief(rootDir: string): ProjectBrief {
 
 export function getProjectSummaryStatus(
   rootDir: string,
-  options: { store?: MemoryStore; config?: ProjectConfig; now?: () => Date; projectState?: ProjectSummary } = {}
+  options: { store?: ProjectSummaryStore; config?: ProjectConfig; now?: () => Date; projectState?: ProjectSummary } = {}
 ): ProjectSummaryStatus {
   const { summaryPath, metaPath } = projectSummaryPaths(rootDir);
   const brief = readProjectBrief(rootDir);
@@ -665,7 +669,7 @@ export async function refreshProjectSummaryIfDue(
   return refreshProjectSummaryInternal(store, config, options, { scheduled: true });
 }
 
-function renderUpdatedSummary(store: MemoryStore, input: ProjectSummaryGeneratorInput, summary: string): string {
+function renderUpdatedSummary(store: Pick<ProjectSummaryStore, "contentPolicy">, input: ProjectSummaryGeneratorInput, summary: string): string {
   return `${store.contentPolicy.text(assembleHumanSummary(input.codeContext.memories, summary)).trim()}\n`;
 }
 
@@ -691,7 +695,7 @@ export function collectProjectSummaryInput(
 }
 
 function collectProjectSummaryInputInternal(
-  store: MemoryStore,
+  store: ProjectSummaryStore,
   config: ProjectConfig,
   options: ProjectSummaryInputOptions = {},
   repository = collectProjectSummaryRepositoryContext(store, config, options)
@@ -732,7 +736,7 @@ function collectProjectSummaryInputInternal(
 }
 
 function collectProjectSummaryRepositoryContext(
-  store: MemoryStore,
+  store: Pick<ProjectSummaryStore, "paths" | "findCommits">,
   config: ProjectConfig,
   options: ProjectSummaryInputOptions
 ): ProjectSummaryRepositoryContext {
@@ -1429,7 +1433,7 @@ function fallbackErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function projectRoot(config: ProjectConfig, store: MemoryStore): string {
+function projectRoot(config: ProjectConfig, store: Pick<ProjectSummaryStore, "paths">): string {
   return config.sources.git.repoPath || store.paths.rootDir;
 }
 
