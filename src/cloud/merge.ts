@@ -291,7 +291,7 @@ export function flagMergeConflicts(store: MemoryStore, memoryIds: readonly strin
     for (const id of memoryIds) {
       const memory = category === "promoted"
         ? store.readMemory(id)
-        : store.listMemoryCandidates({ qualityStatus: "all", owner: "any", limit: null }).find(item => item.id === id);
+        : store.readMemoryCandidate(id);
       if (!memory) continue;
       const reasons = new Set<string>(memory.qualityReasons);
       reasons.add(CONFLICT_QUALITY_REASON);

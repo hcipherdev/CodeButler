@@ -36,6 +36,7 @@ interface DesktopEngineManifest {
   nodeSha256: string;
   hostSha256: string;
   watchSha256: string;
+  fullCliSha256: string;
   installerSha256: string;
   nativeManifestSha256: string;
   nativeBinarySha256: string;
@@ -383,7 +384,7 @@ function readManifest(path: string): DesktopEngineManifest {
   if (
     parsed.protocol !== 1 || !parsed.build?.buildId || !/^[a-f0-9]{64}$/.test(parsed.build.buildId) || !parsed.build.version ||
     parsed.platform !== process.platform || parsed.arch !== process.arch ||
-    !parsed.nodeSha256 || !parsed.hostSha256 || !parsed.watchSha256 || !parsed.installerSha256 ||
+    !parsed.nodeSha256 || !parsed.hostSha256 || !parsed.watchSha256 || !parsed.fullCliSha256 || !parsed.installerSha256 ||
     !parsed.nativeManifestSha256 || !parsed.nativeBinarySha256
   ) throw new Error("The packaged Code Butler runtime manifest is invalid or incompatible");
   for (const [file, hash] of Object.entries(parsed.runtimeFilesSha256 ?? {})) {
@@ -399,6 +400,7 @@ function validateManifest(manifest: DesktopEngineManifest, engine: string, nativ
   verifyHash(executable, manifest.nodeSha256, "Node runtime");
   verifyHash(join(engine, "host.mjs"), manifest.hostSha256, "desktop host");
   verifyHash(join(engine, "watch.mjs"), manifest.watchSha256, "CLI runtime");
+  verifyHash(join(engine, "full-cli.mjs"), manifest.fullCliSha256, "CLI runtime");
   verifyHash(installerPath, manifest.installerSha256, "runtime installer");
   for (const [file, hash] of Object.entries(manifest.runtimeFilesSha256 ?? {})) verifyHash(join(engine, file), hash, "runtime library");
   const nativePlatform = join(native, `${process.platform}-${process.arch}`);
@@ -441,6 +443,7 @@ function stageRelease(
     }
     copyFileSync(join(sourceEngine, "host.mjs"), join(stagingEngine, "host.mjs"));
     copyFileSync(join(sourceEngine, "watch.mjs"), join(stagingEngine, "cli.mjs"));
+    copyFileSync(join(sourceEngine, "full-cli.mjs"), join(stagingEngine, "full-cli.mjs"));
     copyFileSync(join(sourceEngine, "install.mjs"), join(stagingEngine, "install.mjs"));
     copyFileSync(join(sourceEngine, "manifest.json"), join(stagingEngine, "manifest.json"));
     if (existsSync(sourceNative)) cpSync(sourceNative, join(staging, "native"), { recursive: true });
@@ -460,6 +463,7 @@ function releaseMatches(directory: string, manifest: DesktopEngineManifest): boo
       && digest(join(engine, process.platform === "win32" ? "node.exe" : "node")) === manifest.nodeSha256
       && digest(join(engine, "host.mjs")) === manifest.hostSha256
       && digest(join(engine, "cli.mjs")) === manifest.watchSha256
+      && digest(join(engine, "full-cli.mjs")) === manifest.fullCliSha256
       && digest(join(engine, "install.mjs")) === manifest.installerSha256
       && Object.entries(manifest.runtimeFilesSha256 ?? {}).every(([file, hash]) => digest(join(engine, file)) === hash)
       && nativeReleaseMatches(directory, manifest);

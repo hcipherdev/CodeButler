@@ -24,6 +24,8 @@ import {
 import { createEvidenceSignature } from "./evidence-signature.js";
 import { scopeKey } from "./scope.js";
 import { updateMemoryLayer } from "./layer-service.js";
+import { preloadRepositorySections } from "./related-change.js";
+import { withReadCache } from "../retrieval/read-cache.js";
 import { suggestBranchMemoryTriage, type BranchTriageState } from "./branch-triage.js";
 import { suggestMemoryLayerPromotions } from "./layer-promotion.js";
 import { updateMemoryStatus } from "./lifecycle-service.js";
@@ -137,7 +139,17 @@ export function planAutomaticPromotions(
   if (!policy.enabled) {
     return { scanned: 0, decisions: [], policyVersion: PROMOTION_POLICY_VERSION, enabled: false, complete: true };
   }
+  // Planning only reads, and lists every memory several times, so the lists share their reads.
+  return withReadCache(() => planPromotions(store, config, policy, input));
+}
 
+function planPromotions(
+  store: MemoryStore,
+  config: ProjectConfig,
+  policy: AutomaticPromotionConfig,
+  input: PlanAutomaticPromotionsInput
+): AutomaticPromotionPlan {
+  preloadRepositorySections(store);
   const items = collectPlanItems(store, policy, input);
   const coreMemories = store.listMemories({
     lifecycleStatus: "current",
@@ -395,24 +407,27 @@ export function expireUnconfirmedCandidates(store: MemoryStore, config: ProjectC
     `select 1 from memory_reconciliation_items
       where memory_id = ? and category = 'candidate' and state = 'awaiting_correction_approval' limit 1`
   );
-  const at = now ?? new Date().toISOString();
-  let expired = 0;
-  for (const { memory, clock } of candidates) {
+  // Every candidate's review state is read before the first discard is written.
+  const expiring = withReadCache(() => candidates.flatMap(({ memory, clock }) => {
     const attention = lastAttentionDay(store, "candidate", memory.id);
     const touched = attention !== undefined && attention > memory.updatedAt.slice(0, 10) ? attention : memory.updatedAt.slice(0, 10);
-    if (activeDaysSince(clock === "shared" ? sharedDays : localDays, touched) < days) continue;
-    if (reviewedByPerson.get(memory.id) || correctionPending.get(memory.id)) continue;
-    if (effectiveTerminalMemoryReview(store, "candidate", memory) !== undefined) continue;
+    if (activeDaysSince(clock === "shared" ? sharedDays : localDays, touched) < days) return [];
+    if (reviewedByPerson.get(memory.id) || correctionPending.get(memory.id)) return [];
+    if (effectiveTerminalMemoryReview(store, "candidate", memory) !== undefined) return [];
+    return [{ memoryId: memory.id, reviewToken: createMemoryReviewContext(store, "candidate", memory).reviewToken }];
+  }));
+  const at = now ?? new Date().toISOString();
+  for (const { memoryId, reviewToken } of expiring) {
     resolveMemoryReview(store, {
-      memoryId: memory.id,
+      memoryId,
       category: "candidate",
       action: "discard",
       reason: `${CANDIDATE_EXPIRY_REASON_PREFIX}${days} active days: not confirmed or used in that time.`,
-      reviewToken: createMemoryReviewContext(store, "candidate", memory).reviewToken,
+      reviewToken,
       now: at
     }, "system");
-    expired += 1;
   }
+  const expired = expiring.length;
   return expired ? { expired, at } : { expired };
 }
 

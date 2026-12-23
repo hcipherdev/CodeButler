@@ -85,13 +85,13 @@ describe("project narrative summary", () => {
     expect(readFileSync(join(rootDir, "AGENTS.md"), "utf8")).toContain("summarize_active_context");
     expect(readFileSync(join(rootDir, "AGENTS.md"), "utf8")).toContain("search_temporary_memory");
     expect(readFileSync(join(rootDir, "AGENTS.md"), "utf8")).toContain("summarize_recent_activity");
-    expect(readFileSync(join(rootDir, "AGENTS.md"), "utf8")).toContain("git only as secondary corroboration");
+    expect(readFileSync(join(rootDir, "AGENTS.md"), "utf8")).toContain("git only to confirm");
     expect(readFileSync(join(rootDir, "AGENTS.md"), "utf8")).not.toContain("stale agent instructions");
     expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).toContain("sync_project_memory");
-    expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).toContain("where were we?");
-    expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).toContain("what changed recently and why");
+    expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).toContain("Where were we?");
+    expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).toContain("What changed recently and why");
     expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).toContain("last 3 days");
-    expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).toContain("global Code Butler MCP server named `code-butler`");
+    expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).toContain("the `code-butler` MCP server");
     expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).toContain("current_project");
     expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).not.toContain("project-scoped Code Butler MCP tools");
     expect(readFileSync(join(rootDir, "CLAUDE.md"), "utf8")).not.toContain("may be named `code-butler`");

@@ -84,6 +84,8 @@ export type DesktopRequest =
   | { version: 1; action: "ai.clients.connect"; client: import("./ai-clients.js").AiClient }
   | { version: 1; action: "ai.clients.connect-claude-desktop"; root?: string }
   | { version: 1; action: "ai.clients.ensure" }
+  | { version: 1; action: "ai.hooks.status" }
+  | { version: 1; action: "ai.hooks.set"; client: "claude" | "codex"; enabled: boolean }
   | { version: 1; action: "cloud.sync.status"; root: string }
   | { version: 1; action: "cloud.projects.list"; refresh?: boolean }
   | { version: 1; action: "cloud.project.inspect"; root: string; refresh?: boolean }
@@ -156,7 +158,6 @@ export interface DesktopWatcherStatus {
 }
 
 export interface DesktopProjectList {
-  retrievalEngine?: "published" | "legacy";
   projects: DesktopProject[];
   watcher?: DesktopWatcherStatus;
 }
@@ -244,7 +245,7 @@ export interface DesktopProjectOverview {
   cloud: DesktopCloudStatus;
   tiers?: import("../retrieval/tiers.js").MemoryTierCounts;
   working?: import("../retrieval/tiers.js").WorkingMemory[];
-  freshness?: import("../retrieval/index.js").RetrievalFreshness;
+  freshness?: import("../retrieval/tiers.js").RetrievalFreshness;
   /** The repository's own settings that wait for approval on this device; absent when nothing does. */
   trust?: import("../config.js").PendingProjectSettings;
   /** What clears review reminders without a person, so the overview can say what happens next. */
@@ -287,10 +288,9 @@ export type DesktopResult =
   | { vaults: Array<{ id: string; parentProjectId?: string; status: "unassociated" | "pending" | "migrated" }> }
   | { requestId: string; fingerprint: string; expiresAt: number }
   | { fingerprint: string }
-  | { freshness:import("../retrieval/index.js").RetrievalFreshness }
-  | import("../retrieval/index.js").RetrievalPage
+  | { freshness:import("../retrieval/tiers.js").RetrievalFreshness }
   | import("../retrieval/tiers.js").TierPage
-  | ReturnType<typeof import("../retrieval/tiers.js").readPublishedTiers>
+  | Pick<import("../retrieval/tiers.js").TierPage,"counts"|"movement7d"|"freshness">
   | import("../types.js").TemporaryMemory
   | ReturnType<typeof import("../memory/working.js").createWorkingCandidate>
   | ReturnType<typeof import("../memory/layer-service.js").updateMemoryLayer>
@@ -309,6 +309,8 @@ export type DesktopResult =
   | DesktopProjectSources
   | DesktopSourceCheck
   | import("./ai-clients.js").AiClientStatus
+  | import("../agent-hooks/install.js").AgentHookSummary[]
+  | import("../agent-hooks/install.js").AgentHookSummary
   | import("./ai-clients.js").AutoConnectOutcome[]
   | import("./ai-settings.js").AiSettingsView
   | import("./ai-settings.js").ConnectionTestResult

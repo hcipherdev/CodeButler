@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { ProjectMemoryToolHandlers } from "../tools.js";
 import { asCompactJsonContent, asJsonContent, compactOptionalInput, searchMaxCharsSchema } from "./shared.js";
 import { shapeFindMemories } from "../search-response.js";
+import { responseDetailSchema } from "../memory-projection.js";
 
 const memoryType = z.enum(["decision", "bug_fix", "constraint", "rejected_approach"]);
 const branchTriageCategory = z.enum(["candidate", "promoted"]);
@@ -31,7 +32,7 @@ export function registerMemoryToolGroup(
     description:"Read made-durable, project-sharing, replacement and withdrawal activity for the rolling last seven days, including partial historical sharing coverage.",inputSchema:knowledgeFilter
   },async input=>asJsonContent(await handlers.summarize_memory_movement(compactOptionalInput<NonNullable<Parameters<ProjectMemoryToolHandlers["summarize_memory_movement"]>[0]>>(input))));
   server.registerTool("find_memories", {
-    description: "Find promoted or candidate durable project memories." + SCOPE_GUIDANCE + LAYER_GUIDANCE,
+    description: "Find promoted or candidate durable project memories, ranked by relevance to the query. Hits are compact by default; pass detail \"full\" for citations, trust detail and presentation." + SCOPE_GUIDANCE + LAYER_GUIDANCE,
     inputSchema: {
       targetEnvironment: targetEnvironmentSchema.optional(),
       layer: memoryLayerFilterSchema.optional(),
@@ -42,11 +43,12 @@ export function registerMemoryToolGroup(
       qualityStatus: z.enum(["active", "needs_review", "quarantined", "all"]).optional(),
       lifecycleStatus: z.enum(["current", "superseded", "retracted", "all"]).optional(),
       limit: z.number().int().positive().max(100).optional(),
-      maxChars: searchMaxCharsSchema
+      maxChars: searchMaxCharsSchema,
+      detail: responseDetailSchema
     }
-  }, async ({ maxChars, ...input }) => asCompactJsonContent(shapeFindMemories(await handlers.find_memories(
+  }, async ({ maxChars, detail, ...input }) => asCompactJsonContent(shapeFindMemories(await handlers.find_memories(
     compactOptionalInput<Parameters<ProjectMemoryToolHandlers["find_memories"]>[0]>(input)
-  ), maxChars)));
+  ), { query: input.query, maxChars, detail })));
 
   server.registerTool("remember_project_memory", {
     description: "Store an explicit user-requested durable project memory without inspecting local database internals. Promoted writes default to the shared core layer; unpromoted candidates default to the current branch/device layer off the default Git branch unless layer is explicit.",

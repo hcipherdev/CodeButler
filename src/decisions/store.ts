@@ -113,7 +113,10 @@ export function findDecisions(
     status: "promoted",
     limit: limit * 3
   };
-  if (input.topic !== undefined) promotedMemoryQuery.query = input.topic;
+  if (input.topic !== undefined) {
+    promotedMemoryQuery.query = input.topic;
+    promotedMemoryQuery.match = "terms";
+  }
   const promotedDecisions = store
     .listMemories(promotedMemoryQuery)
     .filter((memory) => memory.source === "auto")

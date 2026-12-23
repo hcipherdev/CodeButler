@@ -11,6 +11,8 @@ import { portableProjectConfig } from "../config.js";
 import { CURRENT_SCHEMA_VERSION, initializeSchema } from "../storage/migrations.js";
 import { verifyDatabaseFile } from "../privacy/backup.js";
 import { rebuildSearchIndexes } from "../storage/privacy-maintenance.js";
+import { removeDatabaseBackup } from "../storage/sqlite-files.js";
+import { REPLACED_FILES, removeLeftovers, syncLeftovers } from "./sync-leftovers.js";
 import { buildDatabaseFromRowStream, encodeRowStream } from "./row-stream.js";
 import { installationDeviceId } from "../memory/origin.js";
 import { preferIncomingNarrative, serializeProjectSummaryMeta } from "../project-summary/service.js";
@@ -30,13 +32,12 @@ import {
   type ShareLocalLayers
 } from "./partition.js";
 import { assertNoDatabaseHandles, registerDatabaseHandle, withProjectGate } from "./gate.js";
-import { atomicJson, atomicWrite, binding, saveBinding, syncDirectory, readJson, sha256, stateDirectory, UUID, type Binding } from "./state.js";
+import { atomicCopy, atomicJson, atomicWrite, binding, saveBinding, syncDirectory, readJson, sha256, stateDirectory, UUID, type Binding } from "./state.js";
 import { LOCAL_TABLES, NON_SNAPSHOT_TABLES } from "../storage/shared-changes.js";
 import { isRulesMetadataName } from "../rules/format.js";
 
 export const MAX_COMPRESSED = 256 * 1024 * 1024;
 export const MAX_EXPANDED = 1024 * 1024 * 1024;
-const SQLITE_SIDE_SUFFIXES = ["", "-wal", "-shm"];
 /**
  * Payloads travel as content-addressed blocks rather than inside the manifest, so a
  * segment the server already holds is neither uploaded nor downloaded again. The core
@@ -503,7 +504,7 @@ export async function captureFingerprint(root: string): Promise<string> {
   const dir = join(root, ".code-butler");
   const temporary = join(stateDirectory(root), `capture-${process.pid}-${randomUUID()}.sqlite`);
   mkdirSync(stateDirectory(root), { recursive: true, mode: 0o700 });
-  cleanAbandonedCaptureFiles(stateDirectory(root));
+  cleanAbandonedFiles(stateDirectory(root));
   try {
     await copyLiveDatabase(root, temporary);
     verifyDatabaseFile(temporary);
@@ -515,7 +516,7 @@ export async function captureFingerprint(root: string): Promise<string> {
     verifyDatabaseFile(temporary);
     const hashes = filesIn(dir).map(path => [path, path === "memory.sqlite" ? databaseFingerprint(temporary) : sha256(readFileSync(join(dir, path)))]);
     return sha256(JSON.stringify(hashes));
-  } finally { removeSqliteTempFiles(temporary); }
+  } finally { removeDatabaseBackup(temporary); }
 }
 export async function captureSnapshot(
   root: string,
@@ -528,10 +529,10 @@ export async function captureSnapshot(
   const dir = join(root, ".code-butler");
   const temporary = join(stateDirectory(root), `capture-${process.pid}-${randomUUID()}.sqlite`);
   mkdirSync(stateDirectory(root), { recursive: true, mode: 0o700 });
-  cleanAbandonedCaptureFiles(stateDirectory(root));
+  cleanAbandonedFiles(stateDirectory(root));
   const copyStarted = performance.now();
   try { await copyLiveDatabase(root, temporary); }
-  catch (error) { removeSqliteTempFiles(temporary); throw error; }
+  catch (error) { removeDatabaseBackup(temporary); throw error; }
   const copyMs = performance.now() - copyStarted;
   try {
     await hooks.afterCopy?.();
@@ -618,25 +619,12 @@ export async function captureSnapshot(
       hashAndCompressionMs: Math.round(performance.now() - hashStarted)
     }); } catch { /* Diagnostics must not mask a successful capture. */ }
     return { snapshot, bytes, blocks, peers };
-  } finally { removeSqliteTempFiles(temporary); }
+  } finally { removeDatabaseBackup(temporary); }
 }
 
-function cleanAbandonedCaptureFiles(directory: string): void {
-  const names = readdirSync(directory);
-  for (const name of names) {
-    const match = /^capture-(\d+)-[a-f0-9-]{36}\.sqlite(?:-wal|-shm)?$/i.exec(name);
-    if (!match) continue;
-    const pid = Number(match[1]);
-    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
-    try { process.kill(pid, 0); continue; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue; }
-    try { rmSync(join(directory, name), { force: true }); }
-    catch { /* Cleanup is best effort and never blocks a fresh capture. */ }
-  }
-}
-
-function removeSqliteTempFiles(path: string): void {
-  for (const suffix of SQLITE_SIDE_SUFFIXES) rmSync(`${path}${suffix}`, { force: true });
+function cleanAbandonedFiles(directory: string): void {
+  try { removeLeftovers(syncLeftovers(directory)); }
+  catch { /* Cleanup is best effort and never blocks a fresh capture. */ }
 }
 /**
  * Validates the manifest alone. Payload checks that used to run here now run in
@@ -733,14 +721,29 @@ export function materializeSnapshot(
     });
   return { manifest, files, partitions };
 }
-interface Journal { previousBinding?: Binding; files: Array<{ path: string; data: string }>; incoming: string[] }
+/**
+ * What a restore replaces. `saved` names the folder in the checkout's state directory that holds the files as they
+ * were; a database near 400 MB no longer fits in a journal as text. Older journals carry each file's `data` instead.
+ */
+interface Journal { previousBinding?: Binding; saved?: string; files: Array<{ path: string; data?: string }>; incoming: string[] }
 export function recoverApply(root: string): void {
   const path = join(stateDirectory(root), "apply-journal.json");
   const journal = readJson<Journal>(path); if (!journal) return;
   assertNoDatabaseHandles(root);
   const dir = join(root, ".code-butler");
+  if (journal.saved !== undefined && !REPLACED_FILES.test(journal.saved)) throw new Error("Invalid restore journal");
+  const savedPath = (file: string) => join(stateDirectory(root), journal.saved!, file);
+  // Nothing is removed until every file it would be replaced with is known to be there.
+  for (const file of journal.files) {
+    validArchivePath(file.path);
+    if (file.data === undefined && (journal.saved === undefined || !existsSync(savedPath(file.path)))) throw new Error(`Restore journal is missing its copy of ${file.path}`);
+  }
   for (const name of journal.incoming) { validArchivePath(name); rmSync(join(dir, name), { force: true }); }
-  for (const file of journal.files) { validArchivePath(file.path); mkdirSync(join(dir, file.path, ".."), { recursive: true }); atomicWrite(join(dir, file.path), Buffer.from(file.data, "base64")); }
+  for (const file of journal.files) {
+    mkdirSync(join(dir, file.path, ".."), { recursive: true });
+    if (file.data === undefined) atomicCopy(savedPath(file.path), join(dir, file.path));
+    else atomicWrite(join(dir, file.path), Buffer.from(file.data, "base64"));
+  }
   for (const suffix of ["-wal", "-shm"]) rmSync(join(dir, `memory.sqlite${suffix}`), { force: true });
   verifyDatabaseFile(join(dir, "memory.sqlite"));
   if (journal.previousBinding) saveBinding(root, journal.previousBinding);
@@ -752,8 +755,8 @@ export function applySnapshot(root: string, materialized: MaterializedSnapshot):
   const dir = join(root, ".code-butler"); const state = stateDirectory(root);
   mkdirSync(state, { recursive: true });
   const staged = join(state, `restore-${randomUUID()}.sqlite`);
-  writeFileSync(staged, materialized.files.find(f => f.path === "memory.sqlite")!.data);
   try {
+    writeFileSync(staged, materialized.files.find(f => f.path === "memory.sqlite")!.data);
     verifyAndMigrateSnapshotDatabase(snapshot, staged);
     const target = new DatabaseSync(staged);
     const original = new DatabaseSync(join(dir, "memory.sqlite"));
@@ -795,9 +798,14 @@ export function applySnapshot(root: string, materialized: MaterializedSnapshot):
       .map(file => file.path === NARRATIVE_META && narrative.meta ? { ...file, data: narrative.meta } : file);
     const existing = filesIn(dir);
     const previousBinding = binding(root);
-    const journal: Journal = { ...(previousBinding ? { previousBinding } : {}), files: existing.map(path => ({ path, data: readFileSync(join(dir, path)).toString("base64") })), incoming: incoming.map(f => f.path) };
+    const journal: Journal = { ...(previousBinding ? { previousBinding } : {}), saved: `replaced-${randomUUID()}`, files: existing.map(path => ({ path })), incoming: incoming.map(f => f.path) };
+    const saved = join(state, journal.saved!);
+    try { for (const path of existing) atomicCopy(join(dir, path), join(saved, path)); }
+    catch (error) { rmSync(saved, { recursive: true, force: true }); throw error; }
     atomicJson(join(state, "recovery.json"), journal);
     atomicJson(join(state, "apply-journal.json"), journal);
+    // recovery.json keeps describing the last restore only, so the copies of earlier ones go.
+    for (const name of readdirSync(state)) if (REPLACED_FILES.test(name) && name !== journal.saved) rmSync(join(state, name), { recursive: true, force: true });
     const local = readJson<Config>(join(dir, "config.json")) ?? {};
     try {
       for (const path of existing) if (!narrative.keepLocal || !NARRATIVE_FILES.has(path)) rmSync(join(dir, path), { force: true });
@@ -811,7 +819,7 @@ export function applySnapshot(root: string, materialized: MaterializedSnapshot):
       for (const suffix of ["-wal", "-shm"]) rmSync(join(dir, `memory.sqlite${suffix}`), { force: true });
       verifyDatabaseFile(join(dir, "memory.sqlite")); rmSync(join(state, "apply-journal.json")); syncDirectory(state);
     } catch (error) { recoverApply(root); throw error; }
-  } finally { rmSync(staged, { force: true }); }
+  } finally { removeDatabaseBackup(staged); }
 }
 
 const NARRATIVE_SUMMARY = "project-summary.md", NARRATIVE_META = "project-summary.meta.json";

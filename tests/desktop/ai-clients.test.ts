@@ -1,4 +1,5 @@
 // Tests aiClientStatus(), checkedAiClientStatus(), autoConnectAiClients(), connectAiClient() and stableLauncher() in src/desktop/ai-clients.ts with fake CLIs and settings files, and probeMcpLauncher() in src/desktop/mcp-probe.ts with fake servers.
+import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -251,15 +252,32 @@ describe("probing the MCP command", () => {
     expect(result).toMatchObject({ ok: true, tools: 2 });
   });
 
-  it.each([
+  const failureCases = [
     ["missing", { command: "/nonexistent/code-butler", args: ["mcp"] }],
     ["protocol", fakeServer(`console.log("Welcome to Code Butler"); setInterval(() => {}, 1000);`)],
     ["exited", fakeServer(`console.error("No Git repository found for Code Butler MCP startup."); process.exit(1);`)],
     ["blocked", fakeServer(`process.kill(process.pid, "SIGKILL");`)],
     ["architecture", fakeServer(`console.error("zsh: bad CPU type in executable: node"); process.exit(126);`)]
-  ] as const)("classifies a %s failure with a fix", async (reason, launcherSpec) => {
+  ] as const;
+  // Windows has no signals: a self-SIGKILL is an ordinary exit there, and a blocked launch fails with EACCES or EPERM instead.
+  it.each(failureCases.filter(([reason]) => process.platform !== "win32" || reason !== "blocked"))("classifies a %s failure with a fix", async (reason, launcherSpec) => {
     const result = await probeMcpLauncher(launcherSpec, { timeoutMs: 10_000 });
     expect(result).toMatchObject({ ok: false, reason, fix: expect.any(String) });
+  });
+
+  it.each([
+    ["prints something else", `console.log("Welcome to Code Butler"); setInterval(() => {}, 1000);`, 10_000],
+    ["never answers", "setInterval(() => {}, 1000);", 500]
+  ] as const)("stops a server that %s right away, even if it ignores its closed input", async (_description, script, timeoutMs) => {
+    let server: ChildProcess | undefined;
+    const result = await probeMcpLauncher(fakeServer(script), { timeoutMs, spawnProcess: (command, args, cwd) => {
+      const started = spawn(command, args, { cwd, stdio: "pipe", windowsHide: true });
+      server = started;
+      return started;
+    } });
+    expect(result.ok).toBe(false);
+    expect(server!.killed).toBe(true);
+    await vi.waitFor(() => expect(server!.exitCode ?? server!.signalCode).not.toBeNull());
   });
 
   it("reports a server that never answers as a timeout", async () => {

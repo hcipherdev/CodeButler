@@ -1,7 +1,9 @@
 import { scopesDisjoint } from "./scope.js";
 import { createEvidenceSignature } from "./evidence-signature.js";
 import { createMemorySubjectKey } from "./lifecycle.js";
+import { preloadRepositorySections } from "./related-change.js";
 import type { MemoryStore } from "../storage/store.js";
+import { withReadCache } from "../retrieval/read-cache.js";
 import { withTransaction } from "../storage/transactions.js";
 import type { DurableMemory, EvidenceRef, MemoryQualityStatus, MemoryScope, MemoryType } from "../types.js";
 
@@ -63,7 +65,16 @@ export function auditMemoryConflicts(
   store: MemoryStore,
   options: { fix?: boolean | undefined; now?: string | undefined } = {}
 ): MemoryConflictAuditResult {
+  // As in auditMemoryQuality: nothing cached here is written by the audit.
+  return withReadCache(() => runConflictAudit(store, options));
+}
+
+function runConflictAudit(
+  store: MemoryStore,
+  options: { fix?: boolean | undefined; now?: string | undefined }
+): MemoryConflictAuditResult {
   const now = options.now ?? new Date().toISOString();
+  preloadRepositorySections(store);
   const memories = store.listMemories({ lifecycleStatus: "current", qualityStatus: "all", limit: null });
   const groups = groupBySubject(memories);
   const conflictPairs = [...groups.values()]

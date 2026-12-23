@@ -18,9 +18,11 @@ export function sharingLabel(layer?: string, peer = false): string {
         return peer ? "Another device" : "This device";
     return `${parsed.branch}${parsed.deviceId ? peer ? " · another device" : " · this device" : " · branch memory"}`;
 }
+/** The label of a memory whose scope was never set; it limits nothing, so bullets leave it out. */
+export const UNSPECIFIED_APPLICABILITY = "Applicability not established";
 export function applicabilityLabel(scope?: MemoryScope): string {
     if (!scope || scope.kind === "unspecified")
-        return "Applicability not established";
+        return UNSPECIFIED_APPLICABILITY;
     if (scope.kind === "project")
         return "Project-wide";
     const platforms: Record<string, string> = { win32: "Windows", darwin: "macOS", linux: "Linux" };
@@ -47,7 +49,7 @@ export function presentMemoryMarkdown(p: MemoryPresentation, options: {
     label?: string;
 } = {}): string {
     const details = p.slots.filter(s => s.value !== p.text).map(s => `${s.label.toLowerCase()}: ${escapeMarkdown(s.value)}`);
-    const applies = p.applies === "Project-wide" ? "" : ` — applies when: ${escapeMarkdown(p.applies)}`;
+    const applies = p.applies === "Project-wide" || p.applies === UNSPECIFIED_APPLICABILITY ? "" : ` — applies when: ${escapeMarkdown(p.applies)}`;
     const link = options.link ? ` ([${escapeMarkdown(options.label ?? "View memory")}](${options.link}))` : "";
     return `- ${escapeMarkdown(p.text)}${details.length ? ` (${details.join("; ")})` : ""}${applies}${link}`;
 }

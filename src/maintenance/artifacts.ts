@@ -11,12 +11,14 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
+import { checkoutDirectory } from "../cloud/checkout-path.js";
 import { handleOwnerPid } from "../cloud/gate.js";
+import { syncLeftovers } from "../cloud/sync-leftovers.js";
 import { removeDatabaseBackup } from "../storage/sqlite-files.js";
 import type { ArtifactRetentionConfig } from "../types.js";
 
 export type ArtifactMaintenanceAction = "remove" | "rotate";
-export type ArtifactMaintenanceCategory = "logs" | "projectSummaryBackups" | "handbookBackups" | "recoveryBackups" | "backupSidecars" | "reconnectBackups" | "cloudHandles";
+export type ArtifactMaintenanceCategory = "logs" | "projectSummaryBackups" | "handbookBackups" | "recoveryBackups" | "backupSidecars" | "reconnectBackups" | "cloudHandles" | "syncLeftovers";
 
 export interface ArtifactMaintenanceItem {
   category: ArtifactMaintenanceCategory;
@@ -63,6 +65,7 @@ export function runArtifactMaintenance(
   inspectRecoveryBackups(dataDir, config, options.now ?? new Date(), result);
   inspectReconnectBackups(dataDir, result);
   inspectCloudHandles(dataDir, config, result);
+  inspectSyncLeftovers(rootDir, dataDir, options.now ?? new Date(), result);
   if (options.apply) applyMaintenance(result, config);
   return result;
 }
@@ -183,18 +186,20 @@ function inspectRecoveryBackups(
   // Recognize only sidecars from timestamped Code Butler backups. Give in-flight
   // backup operations the same grace period as recovery copies.
   const sidecars = listFiles(dataDir, (name) =>
-    /^memory\.sqlite\.(?:backup|recovery(?:-merge)?)-\d{4}-\d{2}-\d{2}T[\d-]+Z(?:-[a-f\d-]+)?\.sqlite-(?:wal|shm)$/i.test(name)
+    /^memory\.sqlite\.(?:backup|recovery(?:-merge|-merging)?)-\d{4}-\d{2}-\d{2}T[\d-]+Z(?:-[a-f\d-]+)?\.sqlite-(?:wal|shm|journal)$/i.test(name)
   );
   result.scanned += sidecars.length;
   for (const path of sidecars) {
     const stat = statSync(path);
-    if (stat.mtimeMs > cutoff || existsSync(path.slice(0, -4))) continue;
+    if (stat.mtimeMs > cutoff || existsSync(sidecarOwner(path))) continue;
     result.items.push({
       category: "backupSidecars", action: "remove", path,
       reason: "SQLite backup no longer exists", bytes: stat.size
     });
   }
 }
+
+const sidecarOwner = (path: string): string => path.replace(/-(?:wal|shm|journal)$/, "");
 
 /** Local and cloud snapshot pairs written when a reviewed memory choice is applied. */
 const RECONNECT_BACKUP_SETS = 5;
@@ -231,11 +236,23 @@ function inspectCloudHandles(dataDir: string, config: ArtifactRetentionConfig, r
   }
 }
 
+/** Each sync removes these itself; this reaches projects that no longer sync. */
+function inspectSyncLeftovers(rootDir: string, dataDir: string, now: Date, result: ArtifactMaintenanceResult): void {
+  try {
+    for (const path of syncLeftovers(checkoutDirectory(rootDir), { dataDir, now: now.getTime() })) {
+      result.scanned += 1;
+      result.items.push({ category: "syncLeftovers", action: "remove", path, reason: "left by a sync that was stopped", bytes: statSync(path).size });
+    }
+  } catch (error) {
+    result.warnings.push(`Could not inspect sync leftovers: ${messageFromError(error)}`);
+  }
+}
+
 function applyMaintenance(result: ArtifactMaintenanceResult, config: Pick<ArtifactRetentionConfig, "logs">): void {
   const rotated = result.items.filter((item) => item.action === "rotate");
   for (const item of result.items.filter((candidate) => candidate.action === "remove")) {
     try {
-      if (item.category === "backupSidecars" && existsSync(item.path.slice(0, -4))) continue;
+      if (item.category === "backupSidecars" && existsSync(sidecarOwner(item.path))) continue;
       if (item.category === "recoveryBackups") removeDatabaseBackup(item.path);
       else rmSync(item.path, { force: true });
       result.removed += 1;

@@ -10,7 +10,7 @@
 Install the standalone CLI from npm:
 
 ```bash
-npm install -g code-butler@2.0.2
+npm install -g code-butler
 code-butler --version
 ```
 
@@ -22,7 +22,7 @@ cd CodeButler
 npm ci
 npm run package:crypto   # optional: macOS or Windows with Rust, needed for encrypted cloud sync
 npm pack
-npm install -g ./code-butler-2.0.2.tgz
+npm install -g "./code-butler-$(node -p 'require("./package.json").version').tgz"
 ```
 
 `npm pack` builds the package first. Skip `npm run package:crypto` if you only need

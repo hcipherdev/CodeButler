@@ -30,7 +30,6 @@ describe("automatic project setup", () => {
     directory = makeTempDir(); root = join(directory, "project"); mkdirSync(root);
     const home = join(directory, "home"); mkdirSync(home);
     vi.stubEnv("CODE_BUTLER_HOME", home);
-    vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", "legacy");
     writeFileSync(join(home, "config.json"), "{}");
     saveGeneralSettings({ autoInitializeProjects: true });
     ensureProjectConfig(root);
@@ -260,13 +259,13 @@ describe("automatic project setup", () => {
     finally { await closeProjectMemoryServer(server); }
   });
 
-  it.each(["legacy", "published"])("completes setup through a real %s MCP connection without desktop", async engine => {
+  it("completes setup through a real MCP connection without desktop", async () => {
     const rulesDirectory = join(directory, "home/global/.code-butler/rules"); mkdirSync(rulesDirectory, { recursive: true });
     writeFileSync(join(rulesDirectory, "debug.md"), serializeRule({ schemaVersion: 1, id: "debug", title: "Debug docs", body: "Store debug notes in docs/debug/.", triggers: { actions: ["create_doc"] } }));
     const client = new Client({ name: "setup-test", version: "1" });
     const transport = new StdioClientTransport({
       command: process.execPath, args: ["--import", "tsx", "src/cli.ts", "mcp", "--project-root", root],
-      env: { ...process.env as Record<string, string>, CODE_BUTLER_HOME: join(directory, "home"), CODE_BUTLER_RETRIEVAL_ENGINE: engine }, stderr: "pipe"
+      env: { ...process.env as Record<string, string>, CODE_BUTLER_HOME: join(directory, "home") }, stderr: "pipe"
     });
     const errors: string[] = []; transport.stderr?.on("data", data => errors.push(String(data)));
     try {
@@ -310,7 +309,7 @@ describe("automatic project setup", () => {
     } finally { await client.close(); }
   }, 120_000);
 
-  it.each(["legacy", "published"])("keeps %s MCP responsive during enrichment and stops provider work on shutdown", async engine => {
+  it("keeps MCP responsive during enrichment and stops provider work on shutdown", async () => {
     let requested = false;
     let closed = false;
     const provider = createServer((request, response) => {
@@ -327,7 +326,7 @@ describe("automatic project setup", () => {
     const client = new Client({ name: "slow-provider-test", version: "1" });
     const transport = new StdioClientTransport({ command: process.execPath,
       args: ["--import", "tsx", "src/cli.ts", "mcp", "--project-root", root],
-      env: { ...process.env as Record<string, string>, CODE_BUTLER_HOME: join(directory, "home"), CODE_BUTLER_RETRIEVAL_ENGINE: engine, BUTLER_SETUP_TEST_MISSING_KEY: "test-only" }, stderr: "pipe"
+      env: { ...process.env as Record<string, string>, CODE_BUTLER_HOME: join(directory, "home"), BUTLER_SETUP_TEST_MISSING_KEY: "test-only" }, stderr: "pipe"
     });
     try {
       await client.connect(transport);

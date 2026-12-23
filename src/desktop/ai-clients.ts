@@ -84,6 +84,12 @@ export function stableLauncher(options: AiClientOptions = {}): Launcher {
   return { command: path.join(legacy, "code-butler"), args: ["mcp"] };
 }
 
+/** The installed code-butler command as argv without its "mcp" argument, or undefined when it is not installed. */
+export function installedLauncherCommand(options: AiClientOptions = {}): string[] | undefined {
+  const launcher = stableLauncher(options);
+  return launcherInstalled(context(options), launcher) ? [launcher.command, ...launcher.args.slice(0, -1)] : undefined;
+}
+
 function launcherInstalled(ctx: Context, launcher: Launcher): boolean {
   // The native Store entry point confirms package identity. Its execution alias
   // can run even when Node cannot stat the AppExecLink (EACCES); MCP probing
@@ -376,9 +382,8 @@ export function connectAiClient(client: AiClient, options: AiClientOptions = {})
 const linked = (client: AiClientConnection) => ["connected", "configured", "partial"].includes(client.state);
 
 /** Registration status plus a real start of the stable launcher, which every registered client runs. */
-export async function checkedAiClientStatus(options: AiClientOptions = {}): Promise<AiClientStatus> {
-  const status = aiClientStatus(options);
-  if (!status.launcherInstalled || !status.clients.some(linked)) return status;
+/** Start the installed code-butler command as an MCP server and list its tools: the real check that agents can use it. */
+export async function checkInstalledServer(options: AiClientOptions = {}): Promise<McpProbeResult> {
   const probe = () => (options.probe ?? probeMcpLauncher)(stableLauncher(options));
   let serverCheck = await probe();
   if (!serverCheck.ok && serverCheck.reason !== "timeout") {
@@ -388,6 +393,13 @@ export async function checkedAiClientStatus(options: AiClientOptions = {}): Prom
     await new Promise(resolve => setTimeout(resolve, options.probeRetryDelayMs ?? 2_000));
     serverCheck = await probe();
   }
+  return serverCheck;
+}
+
+export async function checkedAiClientStatus(options: AiClientOptions = {}): Promise<AiClientStatus> {
+  const status = aiClientStatus(options);
+  if (!status.launcherInstalled || !status.clients.some(linked)) return status;
+  const serverCheck = await checkInstalledServer(options);
   if (serverCheck.ok) {
     const clients = status.clients.map(client => client.client === "claude" && client.state === "configured"
       ? { ...client, state: "connected" as const, detail: `${client.detail} Code Butler started successfully.` }
@@ -399,7 +411,16 @@ export async function checkedAiClientStatus(options: AiClientOptions = {}): Prom
     : client) };
 }
 
-export interface AutoConnectOutcome { client: AiClient; label: string; outcome: "connected" | "already" | "skipped" | "failed"; detail: string }
+export interface AutoConnectOutcome {
+  client: AiClient; label: string; outcome: "connected" | "already" | "skipped" | "failed"; detail: string;
+  /**
+   * The client program itself is on this computer: its CLI, or for Claude also Claude Desktop, whose Code tab runs
+   * Claude Code. A leftover registration in a settings file does not count.
+   */
+  installed?: boolean;
+  /** What automatic setup did with the session-start and rule-check hooks (src/agent-hooks/install.ts). */
+  hooks?: import("../agent-hooks/install.js").HookAutoOutcome;
+}
 
 /**
  * Connect each installed client that does not use the stable launcher yet, once per client.
@@ -411,9 +432,10 @@ export function autoConnectAiClients(options: AiClientOptions = {}, missingOnly 
   let marker: Record<string, string> = {};
   try { marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, string>; } catch { /* First run, or an unreadable marker: start fresh. */ }
   const before = JSON.stringify(marker);
-  const status = aiClientStatus(options);
+  const status = aiClientStatus(options), ctx = context(options);
   const outcomes = status.clients.map((client): AutoConnectOutcome => {
-    const base = { client: client.client, label: client.label };
+    const installed = client.cliFound || client.label === CLAUDE_DESKTOP_LABEL || (client.client === "claude" && claudeDesktopTarget(ctx) !== undefined);
+    const base = { client: client.client, label: client.label, installed };
     if (client.state === "connected" || client.state === "configured") {
       marker[client.client] ??= new Date().toISOString();
       return { ...base, outcome: "already", detail: client.detail };

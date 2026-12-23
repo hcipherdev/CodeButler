@@ -19,12 +19,15 @@ beforeEach(() => {
 });
 afterEach(() => cleanupTempDir(home));
 
+// The macOS cases simulate macOS paths with the host's path joins, which only match on a POSIX host.
+const onPosixHost = it.skipIf(process.platform === "win32");
+
 function saveMac(text: string): void {
   mkdirSync(dirname(macConfig), { recursive: true });
   writeFileSync(macConfig, text);
 }
 
-it("offers explicit setup on macOS, preserves settings and backs them up only once", async () => {
+onPosixHost("offers explicit setup on macOS, preserves settings and backs them up only once", async () => {
   const original = '{\r\n  "preferences": {"theme":"dark"},\r\n  "mcpServers": {"other":{"command":"other"}}\r\n}\r\n';
   saveMac(original);
   expect(aiClientStatus(mac).clients[0]).toMatchObject({
@@ -51,12 +54,12 @@ it("offers explicit setup on macOS, preserves settings and backs them up only on
   expect(failed.clients[0]).toMatchObject({ label: "Claude Desktop", state: "failing" });
 });
 
-it("creates a missing macOS config for a detected bundle", () => {
+onPosixHost("creates a missing macOS config for a detected bundle", () => {
   expect(connectClaudeDesktop(mac)).toEqual({ changed: true });
   expect(JSON.parse(readFileSync(macConfig, "utf8"))).toEqual({ mcpServers: { "code-butler": stableLauncher(mac) } });
 });
 
-it("preserves the CLI route and avoids duplicating an inherited registration", () => {
+onPosixHost("preserves the CLI route and avoids duplicating an inherited registration", () => {
   const cli = join(home, ".local", "bin", "claude");
   const options: AiClientOptions = { ...mac, exists: path => path === cli || mac.exists!(path),
     run: command => ({ status: command === cli ? 0 : 1, stdout: "" }) };
@@ -79,7 +82,7 @@ it.each(["{broken", '{"mcpServers":[]}', '{"mcpServers":{"code-butler":{"command
   expect(readdirSync(dirname(macConfig))).toEqual(["claude_desktop_config.json"]);
 });
 
-it("preserves the original on backup failure and preserves a concurrent edit", () => {
+onPosixHost("preserves the original on backup failure and preserves a concurrent edit", () => {
   saveMac('{"original":true}\n');
   expect(() => connectClaudeDesktop({ ...mac, backup: () => { throw new Error("disk full"); } })).toThrow("Could not save");
   expect(readFileSync(macConfig, "utf8")).toBe('{"original":true}\n');

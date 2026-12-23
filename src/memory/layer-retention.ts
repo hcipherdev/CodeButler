@@ -10,6 +10,8 @@ import type {
   OperationActor,
   ProjectConfig
 } from "../types.js";
+import { preloadRepositorySections } from "./related-change.js";
+import { withReadCache } from "../retrieval/read-cache.js";
 import type { MemoryStore } from "../storage/store.js";
 import { afterCommit, withTransaction } from "../storage/transactions.js";
 import { CORE_LAYER, layerLabel, parseLayer } from "./layer.js";
@@ -128,7 +130,8 @@ export function planLayerRetention(
   }
 
   const now = parseNow(input.now);
-  const items = collectItems(store);
+  // Planning only reads; both lists share the commits and changes they check.
+  const items = withReadCache(() => { preloadRepositorySections(store); return collectItems(store); });
   const git = readGitBranchFacts(input.repoPath);
   const decisions = items
     .map((item) => decide(store, policy, item, git, now))

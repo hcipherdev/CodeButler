@@ -1,6 +1,6 @@
 // Tests the Claude Code connection: claudeCliChat() in src/providers/claude-cli.ts and the gate in assertConnectionAllowed() (src/ai/connection-policy.ts) through chatCompletion().
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join, posix } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chatCompletion } from "../../src/ai/chat.js";
 import { CLAUDE_CODE_USER_ONLY } from "../../src/ai/connection-policy.js";
@@ -11,11 +11,8 @@ import type { ExtractorConfig } from "../../src/types.js";
 import { cleanupTempDir, makeTempDir } from "../helpers/temp.js";
 
 let directory: string;
-let home: string;
 beforeEach(() => {
   directory = makeTempDir();
-  home = join(directory, "home");
-  mkdirSync(home, { recursive: true });
   vi.stubEnv("CODE_BUTLER_HOME", join(directory, "config"));
   vi.stubEnv("CODE_BUTLER_AI_USAGE_DIR", join(directory, "usage"));
   vi.stubEnv("CODE_BUTLER_WATCH_TOKEN", "");
@@ -26,11 +23,13 @@ const claude: ExtractorConfig = { provider: "claude-cli", model: "sonnet", apiKe
 const request = { system: "Reply with JSON.", user: "{\"memory\":1}", errorLabel: "Test", invalidResponseMessage: "Invalid" };
 
 interface Call { command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; stdin: string; systemPrompt: string }
+// The fake machine is a Mac, so its paths stay POSIX even when the tests run on Windows.
+const macHome = "/Users/example";
 function fakeClaude(output: Record<string, unknown> | string, installed = true) {
   const calls: Call[] = [];
-  const cli = join(home, ".local", "bin", "claude");
+  const cli = posix.join(macHome, ".local", "bin", "claude");
   const deps: ClaudeCliDeps = {
-    machine: { home, platform: "darwin", env: { PATH: "/usr/bin", ANTHROPIC_API_KEY: "sk-ant-should-not-pass", ANTHROPIC_AUTH_TOKEN: "token", CODE_BUTLER_WATCH_TOKEN: "w", HOME: home } },
+    machine: { home: macHome, platform: "darwin", env: { PATH: "/usr/bin", ANTHROPIC_API_KEY: "sk-ant-should-not-pass", ANTHROPIC_AUTH_TOKEN: "token", CODE_BUTLER_WATCH_TOKEN: "w", HOME: macHome } },
     exists: path => installed && path === cli,
     run: async (command, args, options) => {
       const promptFile = args[args.indexOf("--system-prompt-file") + 1]!;

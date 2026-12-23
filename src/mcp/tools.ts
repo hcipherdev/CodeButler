@@ -365,7 +365,7 @@ export function createProjectMemoryToolHandlers(
     async search_project_memory(input) {
       // Agents phrase queries as loose keywords, so memory matching is by term, not exact phrase.
       const result = withApplicability(await searchProjectMemory(store, config, { ...normalizeSearchInput(input), match: "terms" }, options.searchService), input.targetEnvironment);
-      noteCandidatesUsed(store, result.memories);
+      noteMemoriesUsed(store.paths.rootDir, result.memories);
       return {
         memories: result.memories,
         results: result.results.map((item) => decorateSearchResult(store, item))
@@ -386,7 +386,7 @@ export function createProjectMemoryToolHandlers(
       // The layer filter now travels into storage retrieval, so the result limit
       // applies to matching rows instead of hiding them behind newer core memories.
       const found = await findProjectMemories(store, config, { ...normalizeMemorySearchInput(input), match: "terms" }, options.searchService);
-      noteCandidatesUsed(store, found);
+      noteMemoriesUsed(store.paths.rootDir, found);
       return { results: withApplicability(found, input.targetEnvironment) };
     },
     update_memory_scope(input) { return updateMemoryScope(store, input, "mcp"); },
@@ -447,16 +447,10 @@ export function createProjectMemoryToolHandlers(
       );
       const memoryId = remembered.memory?.id ?? remembered.candidate.id;
       const status = remembered.memory ? "promoted" : "candidate";
+      // Read back by id: a search for the summary could rank other memories above this one.
       const memory = store
-        .searchMemoryLayer({
-          query: remembered.memory?.summary ?? remembered.candidate.summary,
-          type: remembered.memory?.type ?? remembered.candidate.type,
-          status,
-          qualityStatus: "all",
-          lifecycleStatus: "all",
-          limit: 100
-        })
-        .find((result) => result.id === memoryId);
+        .readMemorySearchResultsByIds([memoryId], { includeCandidates: status === "candidate", lifecycleStatus: "all" })
+        .find((result) => result.id === memoryId && result.kind === status);
       if (!memory) {
         throw new Error(`Remembered memory could not be read back: ${memoryId}`);
       }
@@ -1220,7 +1214,13 @@ function asJsonContent(value: unknown): { content: Array<{ type: "text"; text: s
 }
 
 /** Candidates an agent was handed count as used, which keeps them from expiring (src/memory/usage.ts). */
-function noteCandidatesUsed(store: MemoryStore, memories: ReadonlyArray<{ kind: string; id: string; layer?: string | undefined }>): void {
-  noteMemoryUsage(store.paths.rootDir, memories.flatMap((memory) =>
-    memory.kind === "candidate" ? [{ category: "candidate" as const, id: memory.id, layer: memory.layer ?? "core" }] : []));
+/**
+ * Notes that an agent was shown these memories. Candidate use keeps a candidate from expiring;
+ * promoted use ranks memories in the brief (src/project-summary/memory-sections.ts).
+ */
+export function noteMemoriesUsed(rootDir: string, memories: ReadonlyArray<{ kind: string; id: string; layer?: string | undefined }>): void {
+  noteMemoryUsage(rootDir, memories.flatMap((memory) =>
+    memory.kind === "candidate" || memory.kind === "promoted"
+      ? [{ category: memory.kind, id: memory.id, layer: memory.layer ?? "core" }]
+      : []));
 }

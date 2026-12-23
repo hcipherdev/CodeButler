@@ -1,15 +1,13 @@
-// Tests published memory tiers, filter/count agreement, expiry cursors, and working-context actions.
+// Tests readCanonicalTierPage() and readCanonicalFreshness() in src/retrieval/tiers.ts: memory tiers, filter/count agreement, expiry cursors, and working-context actions.
 import { afterEach, describe, expect, it } from "vitest";
 import { openMemoryStore } from "../../src/storage/store.js";
 import { rememberProjectMemory } from "../../src/memory/remember.js";
 import { resolveMemoryReview } from "../../src/memory/review.js";
 import { createWorkingCandidate } from "../../src/memory/working.js";
-import { publishRetrieval, closeRetrievalReaders, withPublishedIndex } from "../../src/retrieval/index.js";
-import { readPublishedTierPage, readPublishedTiers, readCanonicalTierPage, readCanonicalFreshness } from "../../src/retrieval/tiers.js";
+import { readCanonicalTierPage, readCanonicalFreshness } from "../../src/retrieval/tiers.js";
 import { makeTempDir, cleanupTempDir } from "../helpers/temp.js";
 const stores: ReturnType<typeof openMemoryStore>[] = [], roots: string[] = [];
 afterEach(() => {
-    closeRetrievalReaders();
     for (const store of stores.splice(0))
         store.close();
     for (const root of roots.splice(0))
@@ -34,14 +32,13 @@ describe("memory tiers", () => {
         const durable = store.promoteMemoryCandidate(verified.id);
         resolveMemoryReview(store, { memoryId: durable.id, category: "promoted", action: "verify" }, "desktop");
         store.upsertTemporaryMemory({ kind: "task_state", title: "Sync work", summary: "Investigating an encrypted sync failure.", createdAt: now, updatedAt: now, expiresAt: "2026-10-02T12:00:00.000Z" });
-        publishRetrieval(store, root, "fixture");
-        const counts = readPublishedTiers(root, now).counts;
+        const counts = readCanonicalTierPage(store, { limit: 1 }, now).counts;
         expect(counts).toMatchObject({ working: 1, candidates: 1, durable: 2, verified: 1, replaced: 1 });
-        expect(readPublishedTierPage(root, { tier: "durable" }, now).items.map(m => m.id).sort()).toEqual([current.id, durable.id].sort());
-        expect(readPublishedTierPage(root, { tier: "durable", history: true }, now).total).toBe(3);
-        expect(readPublishedTierPage(root, { tier: "verified" }, now).items.map(m => m.id)).toEqual([durable.id]);
-        expect(readPublishedTierPage(root, { tier: "durable", history: true, verifiedOnly: true }, now).items.map(m => m.id)).toEqual([durable.id]);
-        expect(readPublishedTierPage(root, { tier: "candidates" }, now).total).toBe(1);
+        expect(readCanonicalTierPage(store, { tier: "durable" }, now).items.map(m => m.id).sort()).toEqual([current.id, durable.id].sort());
+        expect(readCanonicalTierPage(store, { tier: "durable", history: true }, now).total).toBe(3);
+        expect(readCanonicalTierPage(store, { tier: "verified" }, now).items.map(m => m.id)).toEqual([durable.id]);
+        expect(readCanonicalTierPage(store, { tier: "durable", history: true, verifiedOnly: true }, now).items.map(m => m.id)).toEqual([durable.id]);
+        expect(readCanonicalTierPage(store, { tier: "candidates" }, now).total).toBe(1);
     });
     it("applies reach, owner, quality, type and query before paging and counting", () => {
         const { root, store } = fixture();
@@ -50,29 +47,27 @@ describe("memory tiers", () => {
         save(store, "Use SQLite for branch work.", true, "branch:topic:device:22222222-2222-4222-8222-222222222222");
         save(store, "Use SQLite on another machine.", true, peer);
         store.db.prepare("insert into peer_partitions values('peer',?,'writer','fingerprint',?)").run(peer, now);
-        publishRetrieval(store, root, "fixture");
         for (const reach of ["all", "project", "device", "branch", "branch_device"] as const)
             for (const owner of ["self", "peer", "any"] as const) {
                 const input = { tier: "durable" as const, reach, owner, query: "sqlite", qualityStatus: "all" as const, type: "decision", limit: 1 };
-                const page = readPublishedTierPage(root, input, now);
-                const all = readPublishedTierPage(root, { ...input, limit: 100 }, now);
+                const page = readCanonicalTierPage(store, input, now);
+                const all = readCanonicalTierPage(store, { ...input, limit: 100 }, now);
                 expect(page.total).toBe(all.items.length);
                 if (page.nextCursor)
-                    expect(readPublishedTierPage(root, { ...input, cursor: page.nextCursor }, now).items[0]?.id).toBe(all.items[1]?.id);
+                    expect(readCanonicalTierPage(store, { ...input, cursor: page.nextCursor }, now).items[0]?.id).toBe(all.items[1]?.id);
             }
     });
-    it("expires working rows and restarts their cursor even without a new publication", () => {
+    it("expires working rows and restarts their cursor even without a canonical change", () => {
         const { root, store } = fixture();
         for (const [id, expiry] of [["a", "2026-10-01T12:01:00.000Z"], ["b", "2026-10-01T13:00:00.000Z"]] as const) {
             store.upsertTemporaryMemory({ id, kind: "open_question", title: id!, summary: "An open project question.", createdAt: now, updatedAt: now, expiresAt: expiry });
         }
-        publishRetrieval(store, root, "fixture");
-        const page = readPublishedTierPage(root, { tier: "working", limit: 1 }, now);
+        const page = readCanonicalTierPage(store, { tier: "working", limit: 1 }, now);
         expect(page.total).toBe(2);
         expect(page.freshness.nextExpiryAt).toBe("2026-10-01T12:01:00.000Z");
-        expect(readPublishedTierPage(root, { tier: "working", limit: 1, cursor: page.nextCursor! }, "2026-10-01T12:02:00.000Z").restart).toBe(true);
-        expect(readPublishedTiers(root, "2026-10-01T12:02:00.000Z").counts.working).toBe(1);
-        expect(readPublishedTiers(root, "2026-10-01T12:02:00.000Z").freshness.revision).toBe(page.freshness.revision);
+        expect(readCanonicalTierPage(store, { tier: "working", limit: 1, cursor: page.nextCursor! }, "2026-10-01T12:02:00.000Z").restart).toBe(true);
+        expect(readCanonicalTierPage(store, { limit: 1 }, "2026-10-01T12:02:00.000Z").counts.working).toBe(1);
+        expect(readCanonicalTierPage(store, { limit: 1 }, "2026-10-01T12:02:00.000Z").freshness.revision).toBe(page.freshness.revision);
     });
     it("preserves the original creation time and caps repeated Keep actions at three days", () => {
         const { store } = fixture();
@@ -110,7 +105,7 @@ describe("memory tiers", () => {
         expect(() => createWorkingCandidate(store, { id: temporary.id, type: "decision", text: temporary.summary, destination: "project" }, now)).toThrow("read-only");
         expect(() => createWorkingCandidate(store, { id: temporary.id, type: "decision", text: temporary.summary, destination: "project" }, "2026-10-03T12:00:00.000Z")).toThrow("expired");
     });
-    it("matches canonical and published tier counts, filters and statement search", () => {
+    it("restarts a cursor after a canonical change and reports the next working expiry", () => {
         const { root, store } = fixture();
         save(store, "Use local project storage.");
         save(store, "Evaluate a branch prototype.", false, "branch:prototype");
@@ -123,19 +118,6 @@ describe("memory tiers", () => {
             summary: "Decide how to persist working context.", createdAt: now, updatedAt: now,
             expiresAt: "2026-10-01T12:01:00.000Z"
         });
-        publishRetrieval(store, root, "fixture");
-        for (const tier of ["working", "candidates", "durable", "verified"] as const) {
-            for (const reach of ["all", "project", "device", "branch", "branch_device"] as const) {
-                for (const query of ["", "offline reasoning", "context"]) {
-                    const input = { tier, reach, query, limit: 1 };
-                    const canonical = readCanonicalTierPage(store, input, now);
-                    const published = readPublishedTierPage(root, input, now);
-                    expect(canonical.items.map(item => item.id)).toEqual(published.items.map(item => item.id));
-                    expect(canonical.total).toBe(published.total);
-                    expect(canonical.counts).toEqual(published.counts);
-                }
-            }
-        }
         const first = readCanonicalTierPage(store, { tier: "durable", limit: 1 }, now);
         expect(first.nextCursor).toBeDefined();
         save(store, "Use revision-aware cursors.");
@@ -164,27 +146,5 @@ describe("memory tiers", () => {
             writer.close();
         }
     });
-    it("rebuilds an old-format index atomically instead of publishing a partial upgrade", async () => {
-        const { root, store } = fixture();
-        const memory = save(store, "Use complete index publications.").memory!;
-        await rebuildRetrieval(root);
-        const prior = withPublishedIndex(root, (_db, p) => p.revision);
-        closeRetrievalReaders();
-        // Simulate an earlier publication descriptor while leaving its completed records intact.
-        const { database } = requirePaths(root);
-        const db = new DatabaseSync(database);
-        const row = db.prepare("select value from publication").get() as {
-            value: string;
-        };
-        const publication = JSON.parse(row.value);
-        delete publication.format;
-        db.prepare("update publication set value=?").run(JSON.stringify(publication));
-        db.close();
-        await rebuildRetrieval(root);
-        expect(readPublishedTierPage(root, { tier: "durable" }, now).items[0]?.id).toBe(memory.id);
-        expect(readPublishedTiers(root, now).freshness.revision).not.toBe(prior);
-    });
 });
-import { rebuildRetrieval } from "../../src/retrieval/worker.js";
 import { DatabaseSync } from "node:sqlite";
-import { retrievalPaths as requirePaths } from "../../src/retrieval/paths.js";

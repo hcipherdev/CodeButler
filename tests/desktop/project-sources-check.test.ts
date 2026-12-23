@@ -22,7 +22,6 @@ it("imports new commits on request and records the pass where the overview reads
   // Point every source at the temp folder so the pass never reads the developer's own Codex or Claude logs.
   vi.stubEnv("HOME", join(directory, "user"));
   vi.stubEnv("CODE_BUTLER_HOME", join(directory, "home"));
-  vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", "legacy");
   mkdirSync(root);
   const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "ignore" });
   git("init", "-q"); git("config", "user.email", "test@example.com"); git("config", "user.name", "Test");

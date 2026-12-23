@@ -1,7 +1,6 @@
-// Tests multi-term memory matching (parseQueryTerms, store.searchMemoryLayer, readPublishedMemories), search response shaping in src/mcp/search-response.ts, read_memory_chunk, and generated-commit exclusion from raw search.
+// Tests multi-term memory matching (parseQueryTerms, store.searchMemoryLayer), search response shaping in src/mcp/search-response.ts, read_memory_chunk, and generated-commit exclusion from raw search.
 import { afterEach, describe, expect, it } from "vitest";
 import { openMemoryStore, type MemoryStore } from "../../src/storage/store.js";
-import { closeRetrievalReaders, publishRetrieval, readPublishedChunks, readPublishedMemories, readPublishedRaw } from "../../src/retrieval/index.js";
 import { createProjectMemoryToolHandlers } from "../../src/mcp/tools.js";
 import { parseQueryTerms } from "../../src/search/query-terms.js";
 import { compactMemory, excerptText, shapeFindMemories, shapeSearchProjectMemory } from "../../src/mcp/search-response.js";
@@ -10,7 +9,6 @@ import { cleanupTempDir, makeTempDir } from "../helpers/temp.js";
 
 const opened: Array<{ root: string; store: MemoryStore }> = [];
 afterEach(() => {
-  closeRetrievalReaders();
   for (const { root, store } of opened.splice(0)) {
     store.close();
     cleanupTempDir(root);
@@ -46,45 +44,37 @@ describe("parseQueryTerms", () => {
 });
 
 describe("terms match mode", () => {
-  it("finds a memory regardless of word order on both engines, while phrase mode stays exact", () => {
+  it("finds a memory regardless of word order, while phrase mode stays exact", () => {
     const { root, store } = fixture();
-    publishRetrieval(store, root, "fixture");
     for (const query of ["ChatGPT Sign in", "subscription policy Codex Claude plan"]) {
       const input = { query, match: "terms" as const, qualityStatus: "all" as const, limit: 10 };
       const canonical = store.searchMemoryLayer(input);
       expect(canonical[0]?.title).toBe("Subscription-backed AI connections");
-      expect(readPublishedMemories(root, input).items).toEqual(canonical);
     }
     expect(store.searchMemoryLayer({ query: "ChatGPT Sign in", qualityStatus: "all" })).toEqual([]);
-    expect(readPublishedMemories(root, { query: "ChatGPT Sign in", qualityStatus: "all" }).items).toEqual([]);
   });
 
   it("ranks by matched terms within promoted memories, keeps promoted first, and reports match counts", () => {
     const { root, store } = fixture();
-    publishRetrieval(store, root, "fixture");
     const byTerms = { query: "claude api keys", match: "terms" as const, qualityStatus: "all" as const };
     const ranked = store.searchMemoryLayer(byTerms);
     expect(ranked.map((memory) => [memory.title, memory.match])).toEqual([
       ["Subscription-backed AI connections", { terms: 3, matched: 3 }],
       ["Claude Code install notes", { terms: 3, matched: 1 }]
     ]);
-    expect(readPublishedMemories(root, byTerms).items).toEqual(ranked);
 
     // The candidate matches more terms but still follows the promoted memory.
     const mixed = { query: "chatgpt plan subscription", match: "terms" as const, qualityStatus: "all" as const };
     expect(store.searchMemoryLayer(mixed).map((memory) => [memory.kind, memory.match?.matched])).toEqual([["promoted", 2], ["candidate", 3]]);
-    expect(readPublishedMemories(root, mixed).items).toEqual(store.searchMemoryLayer(mixed));
   });
 
   it("matches phrase mode exactly for single-term queries", () => {
     const { root, store } = fixture();
-    publishRetrieval(store, root, "fixture");
     for (const query of ["", "claude", "ChatGPT", "a", "src/a_b.ts", "中文", "\"literal\"", "  watcher  "]) {
       for (const status of [undefined, "candidate", "promoted"] as const) {
         const phrase = { query, qualityStatus: "all" as const, limit: 5, ...(status ? { status } : {}) };
         const terms = { ...phrase, match: "terms" as const };
         expect(store.searchMemoryLayer(terms)).toEqual(store.searchMemoryLayer(phrase));
-        expect(readPublishedMemories(root, terms).items).toEqual(readPublishedMemories(root, phrase).items);
       }
     }
   });
@@ -154,7 +144,7 @@ describe("search response shaping", () => {
 
     const hit = (await handlers.search_project_memory({ query: "provider" })).results[0]!;
     const many = { memories: Array.from({ length: 6 }, () => memories[0]!), results: Array.from({ length: 6 }, () => ({ ...hit, text: "provider ".repeat(60) })) };
-    const trimmed = shapeSearchProjectMemory(many, { query: "provider", maxChars: 8000 }) as typeof many & { omitted?: Record<string, number> };
+    const trimmed = shapeSearchProjectMemory(many, { query: "provider", maxChars: 8000, detail: "full" }) as typeof many & { omitted?: Record<string, number> };
     expect(JSON.stringify(trimmed).length).toBeLessThanOrEqual(8000);
     expect(trimmed.omitted?.results).toBeGreaterThan(0);
     expect(trimmed.omitted?.memories).toBeGreaterThan(0);
@@ -172,7 +162,7 @@ describe("search response shaping", () => {
     expect(compact.presentation?.headline).toBeUndefined();
     if (memory.statement?.text === memory.summary) expect(compact.statement?.text).toBeUndefined();
     expect(compact.summary).toBe(memory.summary);
-    expect(shapeFindMemories({ results: [memory] }, undefined).results[0]).toEqual(compact);
+    expect(shapeFindMemories({ results: [memory] }, { detail: "full" }).results[0]).toEqual(compact);
   });
 });
 
@@ -196,21 +186,18 @@ describe("generated commits", () => {
     expect(isGeneratedMemoryPath(".code-butler/project-summary.md")).toBe(false);
   });
 
-  it("keeps generated-only commits out of raw search on both engines but leaves them readable", () => {
+  it("keeps generated-only commits out of raw search but leaves them readable", () => {
     const { root, store } = fixture();
     const commit = (hash: string, changedFiles: string[], diffSummary: string) => store.addCommit({ hash, authorName: "Dev", authorEmail: "dev@example.com", authoredAt: "2026-10-20T00:00:00Z", message: "update", changedFiles, diffSummary });
     const summaryHash = "a".repeat(40);
     commit(summaryHash, [".code-butler/project-summary.md"], "needle in the generated summary");
     commit("b".repeat(40), ["src/search/service.ts"], "needle in a real change");
     commit("c".repeat(40), [".code-butler/project-summary.md", "src/x.ts"], "needle in a mixed change");
-    publishRetrieval(store, root, "fixture");
 
     const expected = ["b".repeat(40), "c".repeat(40)];
     expect(store.search({ query: "needle", sourceTypes: ["commit"] }).map((hit) => hit.sourceId).sort()).toEqual(expected);
-    expect(readPublishedRaw(root, { query: "needle", sourceTypes: ["commit"] }).map((hit) => hit.sourceId).sort()).toEqual(expected);
 
     const chunkId = (store.db.prepare("select id from chunks where source_id=?").get(summaryHash) as { id: string }).id;
     expect(store.readSearchResultsByChunkIds([chunkId])).toHaveLength(1);
-    expect(readPublishedChunks(root, [chunkId])).toHaveLength(1);
   });
 });

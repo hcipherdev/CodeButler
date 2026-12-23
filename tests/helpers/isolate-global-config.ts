@@ -4,4 +4,5 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Resolved, because macOS puts the temp directory behind the /var symlink and the rules store refuses symlinked paths.
-process.env.CODE_BUTLER_HOME ??= realpathSync(mkdtempSync(join(tmpdir(), "code-butler-home-")));
+// The native realpath on Windows expands 8.3 short names, such as the RUNNER~1 profile folder on GitHub runners.
+process.env.CODE_BUTLER_HOME ??= (process.platform === "win32" ? realpathSync.native : realpathSync)(mkdtempSync(join(tmpdir(), "code-butler-home-")));

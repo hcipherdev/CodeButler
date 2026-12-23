@@ -8,7 +8,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { registerWatchedProject, listWatchedProjects, globalWatchStatus, runGlobalWatch, unregisterWatchedProject, requestGlobalWatchStop, recordCloudRunSuccess, nextQuietDelay, secretsChangedLocally, cloudActivityMarker } from "../src/global-watch.js";
 import { randomUUID } from "node:crypto";
-import { stateDirectory } from "../src/cloud/state.js";
+import { sha256, stateDirectory } from "../src/cloud/state.js";
 import { secretFolderStamp } from "../src/secrets/files.js";
 import { requestAutomaticSync } from "../src/cloud/sync-owner.js";
 import { saveBinding } from "../src/cloud/state.js";
@@ -344,6 +344,25 @@ describe("global watcher", () => {
     expect(lines.filter(line => line.includes("(full): git sync failed: other"))).toHaveLength(1);
     expect(globalWatchStatus().projects[0]!.lastRun).toMatchObject({ ok: false, error: "git sync failed: other" });
   });
+
+  it("keeps running other projects when a pass cannot save or read its status", async () => {
+    const blockedProject = project("a"), nextProject = project("b");
+    registerWatchedProject(blockedProject); registerWatchedProject(nextProject);
+    const statusDirectory = join(directory, "home", "watch", "status");
+    const passes: string[] = [], logLines: string[] = [];
+    const stop = new AbortController();
+    await runGlobalWatch({ cliPath: "unused", intervalSeconds: 0.05, signal: stop.signal, log: line => logLines.push(line), runProject: async root => {
+      passes.push(root);
+      if (root === blockedProject && passes.length === 1) {
+        // A folder in the way makes both saving and reading this project's status fail.
+        mkdirSync(join(statusDirectory, `${sha256(blockedProject)}.json`, "in-the-way"), { recursive: true });
+      }
+      if (passes.filter(passed => passed === blockedProject).length >= 2 && passes.includes(nextProject)) stop.abort();
+    } });
+    expect(passes).toContain(nextProject);
+    expect(passes.filter(passed => passed === blockedProject).length).toBeGreaterThanOrEqual(2);
+    expect(logLines.filter(line => line.includes("could not save the status of this pass"))).not.toHaveLength(0);
+  }, 20_000);
 
   it("rotates the global watcher logs, which belong to no project", async () => {
     const logs = join(directory, "home", "watch", "logs");

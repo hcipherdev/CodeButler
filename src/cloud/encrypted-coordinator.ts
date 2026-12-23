@@ -19,6 +19,7 @@ import { applySnapshot, bundleResolver, captureFingerprint, captureSnapshot, mat
 import { atomicJson, atomicWrite, binding, ensureCheckoutId, readJson, saveBinding, sha256, stateDirectory, type Binding, type CloudSyncTimings } from "./state.js";
 import { projectTrust } from "./vault-client.js";
 import { recordCloudSyncError } from "./condition.js";
+import { removeLeftovers, syncLeftovers } from "./sync-leftovers.js";
 import { syncProgressWriter } from "./sync-progress.js";
 import { assertRulesBinding } from "../rules/identity.js";
 import { assertBindingIdentity, ProjectLinkChangedError } from "./project-identity.js";
@@ -83,6 +84,14 @@ export function readEncryptedCache(directory: string, ref: CacheRef): PreparedPu
   const parsed = JSON.parse(gunzipSync(bytes,{maxOutputLength:256*1024*1024}).toString()) as PreparedPublication & {objects:Record<string,string>};
   return {...parsed,objects:new Map(Object.entries(parsed.objects).map(([id,b])=>[id,Buffer.from(b,"base64")]))};
 }
+/** Removes what a stopped sync left behind. Only the project lock proves that no merge or restore still uses it. */
+async function removeSyncLeftovers(root: string, directory: string): Promise<void> {
+  const leftovers = () => syncLeftovers(directory, { dataDir: join(root, ".code-butler"), locked: true });
+  try {
+    if (leftovers().length === 0) return;
+    await projectOperation(root, () => removeLeftovers(leftovers()), { name: "Remove sync leftovers", waitMs: 0 });
+  } catch { /* A busy project must not stop the sync; the next one tries again. */ }
+}
 const partitionKey = (bundle: SnapshotBundle) => JSON.stringify(bundle.manifest.segments.filter(segment => segment.kind === "partition").map(segment => [segment.id, segment.fingerprint]).sort());
 
 export async function encryptedCloudSync(root: string, keep?: "local" | "cloud" | "merge", suppliedClient?: AccountClient, review?: SyncReview): Promise<Binding | undefined> {
@@ -120,6 +129,7 @@ export async function encryptedCloudSync(root: string, keep?: "local" | "cloud" 
     return await withProjectGate(directory,async () => {
       ownsGate = true; progress.phase("checking");
       assertCheckoutReady(root);
+      await removeSyncLeftovers(root, directory);
       let state = ensureCheckoutId(root,binding(root)!);
       if (!state.enabled) {
         if (review) throw new Error("The connection changed since the review. Reload before applying a choice.");
@@ -236,9 +246,10 @@ export async function encryptedCloudSync(root: string, keep?: "local" | "cloud" 
               await verifyReviewedHead();
               if(await measuredFingerprint()!==local.snapshot.fingerprint) throw new EncryptionError("conflict");
               // Unattended merges keep their pre-merge backup and wait for a person before a large deletion.
-              return applyCoreMerge(root,remote!.bundle,(mergeBase ?? ancestor)?.bundle,automatic ? {
-                hold: automaticMergeHold, keepBackup: true, ...(carried?.backup ? { previousBackup: carried.backup } : {})
-              } : {});
+              return applyCoreMerge(root,remote!.bundle,(mergeBase ?? ancestor)?.bundle,{
+                onStep: () => progress.phase("merging"),
+                ...(automatic ? { hold: automaticMergeHold, keepBackup: true, ...(carried?.backup ? { previousBackup: carried.backup } : {}) } : {})
+              });
             });
           } catch (error) {
             if (!(error instanceof MergeHeldError)) throw error;

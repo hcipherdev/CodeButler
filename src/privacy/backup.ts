@@ -17,9 +17,11 @@ export interface BackupPurgeResult {
   failed: Array<{ path: string; error: string }>;
 }
 
-export function createRecoveryBackup(databasePath: string, now: Date = new Date()): string {
+const MERGING = "merging-";
+/** `merging` marks the copy an unfinished merge makes, so that copies stopped merges leave can be told from the ones kept on purpose. */
+export function createRecoveryBackup(databasePath: string, now: Date = new Date(), purpose?: "merging"): string {
   const timestamp = now.toISOString().replace(/[:.]/g, "-");
-  const backupPath = `${databasePath}.recovery-${timestamp}-${randomUUID()}.sqlite`;
+  const backupPath = `${databasePath}.recovery-${purpose ? MERGING : ""}${timestamp}-${randomUUID()}.sqlite`;
   const script = `
     const { backup, DatabaseSync } = require('node:sqlite');
     const source = new DatabaseSync(process.argv[1], { readOnly: true });
@@ -27,8 +29,10 @@ export function createRecoveryBackup(databasePath: string, now: Date = new Date(
       .then(() => source.close())
       .catch((error) => { try { source.close(); } catch {} console.error(error); process.exitCode = 1; });
   `;
-  execFileSync(process.execPath, ["-e", script, databasePath, backupPath], { stdio: "ignore", windowsHide: true });
-  verifyDatabaseFile(backupPath);
+  try {
+    execFileSync(process.execPath, ["-e", script, databasePath, backupPath], { stdio: "ignore", windowsHide: true });
+    verifyDatabaseFile(backupPath);
+  } catch (error) { removeDatabaseBackup(backupPath); throw error; }
   return backupPath;
 }
 
@@ -70,7 +74,8 @@ export function retainMergeBackup(databasePath: string, backupPath: string, maxF
     return original;
   }
 
-  const kept = join(dirname(databasePath), prefix + basename(backupPath).slice(`${basename(databasePath)}.recovery-`.length));
+  const name = basename(backupPath).slice(`${basename(databasePath)}.recovery-`.length);
+  const kept = join(dirname(databasePath), prefix + (name.startsWith(MERGING) ? name.slice(MERGING.length) : name));
   // Sidecars move with the file: a WAL holding pages must stay next to the database it belongs to.
   for (const suffix of ["", ...SQLITE_SIDECAR_SUFFIXES]) if (existsSync(`${backupPath}${suffix}`)) renameSync(`${backupPath}${suffix}`, `${kept}${suffix}`);
   return original ?? kept;

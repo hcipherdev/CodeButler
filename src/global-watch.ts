@@ -66,6 +66,10 @@ export function secretsChangedLocally(root: string): boolean {
 export const globalWatchDirectory = (): string => join(globalConfigDir(), "watch");
 const projectDirectory = (): string => join(globalWatchDirectory(), "projects");
 const projectKey = (root: string): string => sha256(root);
+/** The watcher only uses past statuses for backoff and reporting, so an unreadable one must not stop it. */
+function readRunStatus(path: string): WatchRunStatus | undefined {
+  try { return readJson<WatchRunStatus>(path); } catch { return undefined; }
+}
 function registrationFiles(root: string): string[] {
   if (!existsSync(projectDirectory())) return [];
   return readdirSync(projectDirectory()).filter(n => /^[a-f0-9]{64}\.json$/.test(n)).filter(n => {
@@ -279,7 +283,7 @@ export async function runGlobalWatch(options: GlobalWatchOptions): Promise<void>
         if (kind === "cloud" && secretsEnabled(root)) nextSecretsRunAt.set(root, Date.now() + QUIET_DELAY_MS);
         const promise = (async () => {
           const statusPath = join(directory, kind === "cloud" ? "cloud-status" : "status", `${projectKey(root)}.json`);
-          const previous = readJson<WatchRunStatus>(statusPath);
+          const previous = readRunStatus(statusPath);
           const lastSuccessAt = previous?.lastSuccessAt ?? (previous?.ok ? previous.checkedAt : undefined);
           const status: WatchRunStatus = { root, checkedAt: new Date().toISOString(), ok: false, ...(lastSuccessAt ? { lastSuccessAt } : {}) };
           let network = false, secretsIdle = false, ingestionIdle = false;
@@ -329,7 +333,10 @@ export async function runGlobalWatch(options: GlobalWatchOptions): Promise<void>
             nextRemoteCheckAt.set(root, Date.now() + delay);
           }
           if (options.once) completedOnce.add(root);
-          atomicJson(statusPath, status);
+          try { atomicJson(statusPath, status); }
+          catch (error) {
+            options.log?.(`${status.checkedAt} ${root} (${kind}): could not save the status of this pass: ${error instanceof Error ? error.message : String(error)}`);
+          }
           // The status file still records every pass; the log skips a failure that only repeats the last one.
           const repeated = !status.ok && previous?.ok === false && previous.error === status.error;
           if (!(network && !status.ok) && !repeated) options.log?.(`${status.checkedAt} ${root} (${kind}): ${status.ok ? kind === "full" && ingestionIdle ? "unchanged" : "updated" : status.error}`);
@@ -392,7 +399,7 @@ export async function runGlobalWatch(options: GlobalWatchOptions): Promise<void>
           const retryAt = (root: string, kind: WatchJobKind): number => {
             const key = `${kind}:${root}`;
             let retry = retries.get(key);
-            const saved = !retry || kind === "cloud" ? readJson<WatchRunStatus>(join(directory, kind === "cloud" ? "cloud-status" : "status", `${projectKey(root)}.json`)) : undefined;
+            const saved = !retry || kind === "cloud" ? readRunStatus(join(directory, kind === "cloud" ? "cloud-status" : "status", `${projectKey(root)}.json`)) : undefined;
             if (!retry && saved?.nextRetryAt && saved.nextRetryAt > now) {
               retry = { count: saved.retryCount ?? 1, nextAt: saved.nextRetryAt, failedAt: Date.parse(saved.checkedAt) };
               retries.set(key, retry);

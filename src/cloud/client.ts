@@ -21,7 +21,9 @@ import { assertCheckoutReady } from "./checkout-path.js";
 import { adoptNewerNarrative } from "../project-summary/service.js";
 import { DatabaseSync } from "node:sqlite";
 import { readSharedChangeSignal } from "../storage/shared-changes.js";
-import { rmSync, writeFileSync } from "node:fs";
+import { withReadCache } from "../retrieval/read-cache.js";
+import { writeFileSync } from "node:fs";
+import { removeDatabaseBackup } from "../storage/sqlite-files.js";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { z } from "zod";
 import {
@@ -462,78 +464,92 @@ export interface CoreMergeOptions {
   keepBackup?: boolean;
   /** The pre-merge copy from an earlier pass of the same merge. */
   previousBackup?: string;
+  /** Called after each long step; the watcher stops a sync that shows no progress for ten minutes. */
+  onStep?: () => void;
 }
 export function applyCoreMerge(root: string, remote: SnapshotBundle, ancestor?: SnapshotBundle, options: CoreMergeOptions = {}): MergeCoreResult & { backup?: string } {
   const state = stateDirectory(root);
   const remotePath = join(state, `merge-remote-${randomUUID()}.sqlite`);
   const ancestorPath = join(state, `merge-ancestor-${randomUUID()}.sqlite`);
-  writeFileSync(remotePath, materializeSnapshot(remote.manifest, bundleResolver(remote.blocks)).files.find(file => file.path === "memory.sqlite")!.data);
-  verifyAndMigrateSnapshotDatabase(remote.manifest, remotePath);
-  if (ancestor) {
-    writeFileSync(ancestorPath, materializeSnapshot(ancestor.manifest, bundleResolver(ancestor.blocks)).files.find(file => file.path === "memory.sqlite")!.data);
-    verifyAndMigrateSnapshotDatabase(ancestor.manifest, ancestorPath);
-  } else {
-    const empty = new DatabaseSync(ancestorPath);
-    try { initializeSchema(empty, ancestorPath, { backupRetention: 0, createBackup: false }); } finally { empty.close(); }
-  }
-  const config = loadProjectConfig(root);
-  const store = openConfiguredMemoryStore(root, config);
-  const remoteDb = new DatabaseSync(remotePath, { readOnly: true });
-  const ancestorDb = new DatabaseSync(ancestorPath, { readOnly: true });
-  const backup = createRecoveryBackup(store.paths.databasePath, new Date());
-  let forgotten = 0, merging = false, committed = false;
+  // Closed in reverse, and only then are the merge's own files removed: Windows keeps an open file.
+  const opened: Array<{ close: () => void }> = [];
   try {
-    store.init();
-    const now = new Date().toISOString();
-    const shared = options.hold ? sharedMemoryCount(store.db) : 0;
-    merging = true;
-    const result = withTransaction(store.db, () => {
-      const merged = mergeCore(store.db, remoteDb, ancestorDb);
-      // Adopted temporary memories carry the masked path; they belong to this checkout now.
-      store.db.prepare("update temporary_memories set project_id = ? where project_id = ?").run(root, MASKED_PROJECT);
-      if (options.hold) {
-        const summary = { shared, deleted: memoryChanges(merged).deleted }, reason = options.hold(summary);
-        if (reason) throw new MergeHeldError(reason, summary);
-      }
-      forgotten = enforceSourceTombstones(store, remoteDb);
-      rebuildPrivacyDerivedIndexes(store.db);
-      auditMemoryConflicts(store, { fix: true, now });
-      auditMemoryQuality(store, { fix: true, now });
-      // Flagged last: the quality audit recomputes status from evidence, so marking a
-      // merge conflict before it runs would have the audit quietly clear the mark.
-      flagMergeConflicts(store, merged.reviewMemoryIds, now);
-      assertPrivacyDatabaseIntegrity(store.db);
-      recordCompletedOperation(store.db, {
-        operationType: "cloud_merge",
-        actor: "cli",
-        metadata: { count: merged.adopted + merged.deleted, category: "memories", identifier: `merge-${merged.flagged}` },
-        startedAt: now
-      }, now);
-      return merged;
-    });
-    committed = true;
-    adoptRemoteNarrative(root, remote);
-    if (forgotten) { purgeRetrieval(root); invalidateHandbookExport(root); }
-    if (!options.keepBackup) { removeRecoveryBackup(backup); return result; }
-    // The merge is committed; backup cleanup must not make it fail.
-    try {
-      const retained = retainMergeBackup(store.paths.databasePath, backup, config.retention!.artifacts.recoveryBackups.maxFiles, options.previousBackup);
-      return retained ? { ...result, backup: retained } : result;
-    } catch { return { ...result, backup }; }
-  } catch (error) {
-    // A held merge rolled back before writing; there is nothing to recover.
-    if (error instanceof MergeHeldError) { removeRecoveryBackup(backup); throw error; }
-    // A merge that failed and rolled back left memory as it was. Retried merges would otherwise
-    // keep a full copy of the database for every attempt.
-    if (merging && !committed && !store.db.isTransaction) {
-      removeRecoveryBackup(backup);
-      throw new Error(`Cloud merge failed and was rolled back: ${error instanceof Error ? error.message : String(error)}`);
+    writeFileSync(remotePath, materializeSnapshot(remote.manifest, bundleResolver(remote.blocks)).files.find(file => file.path === "memory.sqlite")!.data);
+    verifyAndMigrateSnapshotDatabase(remote.manifest, remotePath);
+    if (ancestor) {
+      writeFileSync(ancestorPath, materializeSnapshot(ancestor.manifest, bundleResolver(ancestor.blocks)).files.find(file => file.path === "memory.sqlite")!.data);
+      verifyAndMigrateSnapshotDatabase(ancestor.manifest, ancestorPath);
+    } else {
+      const empty = new DatabaseSync(ancestorPath);
+      try { initializeSchema(empty, ancestorPath, { backupRetention: 0, createBackup: false }); } finally { empty.close(); }
     }
-    // The backup is the only way back from a half-applied merge, so it is retained.
-    throw new Error(`Cloud merge failed; recovery backup retained at ${backup}: ${error instanceof Error ? error.message : String(error)}`);
+    const config = loadProjectConfig(root);
+    options.onStep?.();
+    const store = openConfiguredMemoryStore(root, config); opened.push(store);
+    const remoteDb = new DatabaseSync(remotePath, { readOnly: true }); opened.push(remoteDb);
+    const ancestorDb = new DatabaseSync(ancestorPath, { readOnly: true }); opened.push(ancestorDb);
+    const backup = createRecoveryBackup(store.paths.databasePath, new Date(), "merging");
+    let forgotten = 0, merging = false, committed = false;
+    try {
+      store.init();
+      const now = new Date().toISOString();
+      const shared = options.hold ? sharedMemoryCount(store.db) : 0;
+      merging = true;
+      const result = withTransaction(store.db, () => {
+        const merged = mergeCore(store.db, remoteDb, ancestorDb);
+        options.onStep?.();
+        // Adopted temporary memories carry the masked path; they belong to this checkout now.
+        store.db.prepare("update temporary_memories set project_id = ? where project_id = ?").run(root, MASKED_PROJECT);
+        if (options.hold) {
+          const summary = { shared, deleted: memoryChanges(merged).deleted }, reason = options.hold(summary);
+          if (reason) throw new MergeHeldError(reason, summary);
+        }
+        forgotten = enforceSourceTombstones(store, remoteDb);
+        rebuildPrivacyDerivedIndexes(store.db);
+        options.onStep?.();
+        // Evidence is final from here on, so both audits and the flags can share what they read.
+        withReadCache(() => {
+          auditMemoryConflicts(store, { fix: true, now });
+          options.onStep?.();
+          auditMemoryQuality(store, { fix: true, now });
+          options.onStep?.();
+          // Flagged last: the quality audit recomputes status from evidence, so marking a
+          // merge conflict before it runs would have the audit quietly clear the mark.
+          flagMergeConflicts(store, merged.reviewMemoryIds, now);
+        });
+        assertPrivacyDatabaseIntegrity(store.db);
+        recordCompletedOperation(store.db, {
+          operationType: "cloud_merge",
+          actor: "cli",
+          metadata: { count: merged.adopted + merged.deleted, category: "memories", identifier: `merge-${merged.flagged}` },
+          startedAt: now
+        }, now);
+        return merged;
+      });
+      committed = true;
+      adoptRemoteNarrative(root, remote);
+      if (forgotten) { purgeRetrieval(root); invalidateHandbookExport(root); }
+      if (!options.keepBackup) { removeRecoveryBackup(backup); return result; }
+      // The merge is committed; backup cleanup must not make it fail.
+      try {
+        const retained = retainMergeBackup(store.paths.databasePath, backup, config.retention!.artifacts.recoveryBackups.maxFiles, options.previousBackup);
+        return retained ? { ...result, backup: retained } : result;
+      } catch { return { ...result, backup }; }
+    } catch (error) {
+      // A held merge rolled back before writing; there is nothing to recover.
+      if (error instanceof MergeHeldError) { removeRecoveryBackup(backup); throw error; }
+      // A merge that failed and rolled back left memory as it was. Retried merges would otherwise
+      // keep a full copy of the database for every attempt.
+      if (merging && !committed && !store.db.isTransaction) {
+        removeRecoveryBackup(backup);
+        throw new Error(`Cloud merge failed and was rolled back: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      // The backup is the only way back from a half-applied merge, so it is retained.
+      throw new Error(`Cloud merge failed; recovery backup retained at ${backup}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   } finally {
-    remoteDb.close(); ancestorDb.close(); store.close();
-    for (const path of [remotePath, ancestorPath]) for (const suffix of ["", "-wal", "-shm"]) rmSync(`${path}${suffix}`, { force: true });
+    for (const database of opened.reverse()) database.close();
+    for (const path of [remotePath, ancestorPath]) removeDatabaseBackup(path);
   }
 }
 

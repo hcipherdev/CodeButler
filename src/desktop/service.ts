@@ -2,9 +2,6 @@ import { existsSync, statSync } from "node:fs";
 import { rulesRequestSchemas, handleRulesDesktopRequest, StaleRuleError, type RulesDesktopDependencies } from "../rules/desktop.js";
 import { projectRulesDesktopSchemas, readProjectRules, resolveProjectRuleConflict, reviewProjectRule, saveProjectRule } from "../rules/project-rules.js";
 import { assertOrdinaryProject } from "../rules/identity.js";
-import { retrievalEnabled } from "../retrieval/paths.js";
-import { readPublishedMemories, readPublishedDetail, readPublishedSummary, withPublishedIndex } from "../retrieval/index.js";
-import { scheduleRetrieval, requestRetrievalRefresh } from "../retrieval/worker.js";
 import { withReadCache } from "../retrieval/read-cache.js";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -52,15 +49,17 @@ import {
 } from "../global-watch.js";
 import { getProjectSummaryStatus, readProjectBrief, refreshProjectSummary } from "../project-summary/service.js";
 import { autoConnectAiClients, checkedAiClientStatus, connectAiClient, connectClaudeDesktop } from "./ai-clients.js";
+import { agentHookSummaries, ensureDefaultAgentHooks, installAgentHooks, recordHookChoice, uninstallAgentHooks } from "../agent-hooks/install.js";
 import { finishChatGptConnectionSignIn, listConnectionModels, readAiSettings, removeConnectionKey, saveAiSettings, setConnectionKey, startChatGptConnectionSignIn, testConnection } from "./ai-settings.js";
 import { checkForUpdate, downloadUpdate } from "./updater.js";
+import type { UpdateDownloadProgress } from "./update-progress.js";
 import type { AiSettings, ProjectConfig } from "../types.js";
 import { importNewGitCommits, ingestionOutcomes, syncWatchedProjectMemory, type SyncRunResult } from "../sync/service.js";
 import { memoryScopeSchema } from "../memory/scope.js";
 import { isPeerLayer } from "../memory/peer-layer.js";
 import { memoryStatementSchema } from "../memory/statement.js";
 import { presentMemory, sharingLabel } from "../memory/presentation.js";
-import { readPublishedTierPage, readPublishedTiers, readPublishedWorkingDetail, readCanonicalTierPage, readCanonicalFreshness, readCanonicalOverviewTiers } from "../retrieval/tiers.js";
+import { readCanonicalTierPage, readCanonicalFreshness, readCanonicalOverviewTiers } from "../retrieval/tiers.js";
 import { createWorkingCandidate } from "../memory/working.js";
 import { memoryStatementFieldsSchema } from "../memory/statement.js";
 import { updateMemoryLayer } from "../memory/layer-service.js";
@@ -216,6 +215,8 @@ const requestSchema = z.discriminatedUnion("action", [
   z.object({ version: z.literal(1), action: z.literal("ai.clients.connect"), client: z.enum(["claude", "codex"]) }).strict(),
   z.object({ version: z.literal(1), action: z.literal("ai.clients.connect-claude-desktop"), root: rootSchema.optional() }).strict(),
   z.object({ version: z.literal(1), action: z.literal("ai.clients.ensure") }).strict(),
+  z.object({ version: z.literal(1), action: z.literal("ai.hooks.status") }).strict(),
+  z.object({ version: z.literal(1), action: z.literal("ai.hooks.set"), client: z.enum(["claude", "codex"]), enabled: z.boolean() }).strict(),
   z.object({ version: z.literal(1), action: z.literal("ai.settings.read"), root: rootSchema.optional() }).strict(),
   z.object({ version: z.literal(1), action: z.literal("ai.settings.save"), root: rootSchema.optional(), settings: aiSettingsSchema }).strict(),
   z.object({ version: z.literal(1), action: z.literal("ai.connection.setKey"), root: rootSchema.optional(), connectionId: aiIdSchema, key: z.string().min(1).max(4096), saveToEnv: z.boolean().optional(), preferSaved: z.boolean().optional() }).strict(),
@@ -330,6 +331,7 @@ export interface DesktopServiceOptions extends RulesDesktopDependencies {
   setCloudSyncEnabled?: typeof setEncryptedCloudSyncEnabled;
   automaticConnection?: AutomaticConnectionOptions;
   bootstrapAccount?: typeof bootstrapAccount;
+  onUpdateDownloadProgress?: (progress: UpdateDownloadProgress) => void;
 }
 
 export async function handleDesktopRequest(input: unknown, options: DesktopServiceOptions = {}): Promise<DesktopResult> {
@@ -464,7 +466,8 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
     case "ai.clients.status":
       return await checkedAiClientStatus(request.root ? { root: requireRegisteredProject(request.root).root } : {});
     case "ai.clients.ensure":
-      return autoConnectAiClients({}, true);
+      // Rule checks are on by default for installed clients whose Code Butler connection really starts.
+      return await ensureDefaultAgentHooks(autoConnectAiClients({}, true));
     case "ai.settings.read":
       return readAiSettings(request.root ? requireRegisteredProject(request.root).root : undefined);
     case "ai.settings.save":
@@ -478,7 +481,7 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
     case "update.check":
       return aiSettingsAction(() => checkForUpdate());
     case "update.download":
-      return aiSettingsAction(() => downloadUpdate(request.updateVersion));
+      return aiSettingsAction(() => downloadUpdate(request.updateVersion, undefined, undefined, undefined, undefined, options.onUpdateDownloadProgress));
     case "ai.models.list":
       return aiSettingsAction(() => listConnectionModels(request.connectionId));
     case "ai.chatgpt.start":
@@ -491,6 +494,16 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
     case "ai.clients.connect":
       try { return connectAiClient(request.client); }
       catch (error) { throw new DesktopServiceError("invalid-request", error instanceof Error ? error.message : "The connection could not be set up."); }
+    case "ai.hooks.status":
+      // The desktop engine is bundled: hooks must call the installed code-butler command, never this build's files.
+      return agentHookSummaries({ requireInstalled: true });
+    case "ai.hooks.set":
+      try {
+        if (request.enabled) installAgentHooks(request.client, { requireInstalled: true });
+        else uninstallAgentHooks(request.client, { requireInstalled: true });
+        recordHookChoice(request.client);
+        return agentHookSummaries({ requireInstalled: true }).find(item => item.client === request.client)!;
+      } catch (error) { throw new DesktopServiceError("invalid-request", error instanceof Error ? error.message : "The hooks could not be changed."); }
     case "ai.clients.connect-claude-desktop":
       try { return connectClaudeDesktop(request.root ? { root: requireRegisteredProject(request.root).root } : {}); }
       catch (error) { throw new DesktopServiceError("invalid-request", error instanceof Error ? error.message : "The connection could not be set up."); }
@@ -521,31 +534,19 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
       return searchMemories(requireRegisteredProject(request.root), request.query, request.qualityStatus ?? "all", request.offset ?? 0, request.limit ?? 20);
     case "memory.tiers": {
       const project=requireRegisteredProject(request.root);
-      if(!retrievalEnabled())return canonicalDesktopRead(project.root,store=>{const page=readCanonicalTierPage(store,{limit:1});return {counts:page.counts,movement7d:page.movement7d,freshness:page.freshness};});
-      scheduleRetrieval(project.root);return readPublishedTiers(project.root);
+      return canonicalDesktopRead(project.root,store=>{const page=readCanonicalTierPage(store,{limit:1});return {counts:page.counts,movement7d:page.movement7d,freshness:page.freshness};});
     }
     case "memory.page": {
       const project=requireRegisteredProject(request.root);
-      if(!retrievalEnabled() && request.tier)return canonicalDesktopRead(project.root,store=>{
+      return canonicalDesktopRead(project.root,store=>{
         const {root:_root,version:_version,action:_action,...input}=request;
         const page=readCanonicalTierPage(store,input);
         return {...page,items:page.items.map(m=>"qualityStatus" in m ? desktopMemory(store,m as MemorySearchResult) : m)};
       });
-      scheduleRetrieval(project.root);
-      return withPublishedIndex(project.root,()=>{
-        if (request.tier) {
-          const {root:_root,version:_version,action:_action,...input}=request;
-          const page=readPublishedTierPage(project.root,input);
-          return {...page,items:page.items.map(m => "qualityStatus" in m ? publishedDesktopMemory(project.root,m as MemorySearchResult) : m)};
-        }
-        const page=readPublishedMemories(project.root,{query:request.query ?? "",qualityStatus:request.qualityStatus ?? "all",lifecycleStatus:"all",owner:"any",layer:"all",summaryOnly:true,limit:request.limit ?? 50,...(request.cursor ? {cursor:request.cursor} : {})});
-        return {...page,items:page.items.map(memory=>publishedDesktopMemory(project.root,memory))};
-      });
     }
     case "memory.freshness": {
       const project=requireRegisteredProject(request.root);
-      if (!retrievalEnabled()) return canonicalDesktopRead(project.root, store => ({ freshness: readCanonicalFreshness(store) }), true);
-      scheduleRetrieval(project.root);return {freshness:readPublishedTiers(project.root).freshness};
+      return canonicalDesktopRead(project.root, store => ({ freshness: readCanonicalFreshness(store) }), true);
     }
     case "memory.detail": {
       const project = requireRegisteredProject(request.root);
@@ -564,15 +565,11 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
     case "memory.export": return canonicalDesktopRead(requireRegisteredProject(request.root).root,store=>exportMemoryHandbook(store,request));
     case "memory.working.detail": {
       const project=requireRegisteredProject(request.root);
-      if(!retrievalEnabled())return canonicalDesktopRead(project.root,store=>{
+      return canonicalDesktopRead(project.root,store=>{
         const memory=store.readTemporaryMemory(request.id);
         if(!memory || memory.expiresAt<=new Date().toISOString())throw new DesktopServiceError("not-found","Working context has expired or is unavailable");
         return {...memory,peer:isPeerLayer(store,memory.layer),sharing:sharingLabel(memory.layer,isPeerLayer(store,memory.layer))};
       });
-      scheduleRetrieval(project.root);
-      const memory=readPublishedWorkingDetail(project.root,request.id);
-      if (!memory) throw new DesktopServiceError("not-found","Working context has expired or is unavailable");
-      return memory;
     }
     case "memory.working.keep":
     case "memory.working.candidate":
@@ -587,7 +584,7 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
             return updateMemoryLayer(store,{memoryId:request.id,category:request.category,layer:"core",reason:request.reason},"desktop");
           } finally {store.close();}
         });
-        if(retrievalEnabled()) scheduleRetrieval(root);return result;
+        return result;
       } catch(error) {throw new DesktopServiceError("invalid-request",error instanceof Error ? error.message : "Memory change could not be saved");}
     }
     case "memory.review.resolve":
@@ -604,7 +601,7 @@ export async function handleDesktopRequest(input: unknown, options: DesktopServi
         const store = openConfiguredMemoryStore(root);
         store.init();
         try { return restoreCandidateExpiry(store, { at: request.at, ids: request.ids }, "desktop"); } finally { store.close(); }
-      }).finally(() => { if (retrievalEnabled()) scheduleRetrieval(root); });
+      });
     }
     case "memory.ai.preview": {
       const root = requireRegisteredProject(request.root).root;
@@ -994,7 +991,6 @@ function ensureDesktopGlobalWatcher(): void {
 function listProjects(options: DesktopServiceOptions): DesktopProjectList {
   return {
     projects: listWatchedProjectStatuses().map(desktopProject),
-    retrievalEngine: retrievalEnabled() ? "published" : "legacy",
     ...(options.watcherServiceStatus ? { watcher: options.watcherServiceStatus() } : {})
   };
 }
@@ -1126,7 +1122,7 @@ const EXPIRY_RESTORE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 
 /**
  * The last expiry pass from the synced review rows, on any device, while recent and not
- * fully restored. The published index carries it, so the overview needs no store open.
+ * fully restored.
  */
 function restorableExpiry(pass: CandidateExpiryPass | undefined): { lastExpiry?: CandidateExpiryPass } {
   if (!pass || pass.restorable === 0 || Date.now() - Date.parse(pass.at) > EXPIRY_RESTORE_WINDOW_MS) return {};
@@ -1134,15 +1130,6 @@ function restorableExpiry(pass: CandidateExpiryPass | undefined): { lastExpiry?:
 }
 
 async function projectOverview(project: WatchedProject & { lastRun?: DesktopProject["lastRun"]; lastCloudRun?: DesktopProject["lastCloudRun"] }): Promise<DesktopProjectOverview> {
-  if(retrievalEnabled()) {
-    scheduleRetrieval(project.root);
-    return withPublishedIndex(project.root,()=>{
-      const {summary:memory,status,lastExpiry}=readPublishedSummary(project.root); const brief=readProjectBrief(project.root);
-      const {counts:tiers,freshness}=readPublishedTiers(project.root);
-      const working=readPublishedTierPage(project.root,{tier:"working",limit:3}).items as import("../retrieval/tiers.js").WorkingMemory[];
-      return {project:desktopProject(project),narrative:{exists:brief.exists,summary:brief.summary,status:status ?? getProjectSummaryStatus(project.root)},memory,tiers,working,freshness,cloud:cloudStatusForProject(project),...overviewAutomation(project.root,undefined,lastExpiry),...overviewTrust(project.root)};
-    });
-  }
   return timedOverviewRead(project.root, "overview", store => {
     const config = loadProjectConfig(project.root);
     const brief = readProjectBrief(project.root);
@@ -1239,10 +1226,6 @@ async function searchMemories(
   offset: number,
   limit: number
 ) {
-  if(retrievalEnabled()) {
-    scheduleRetrieval(project.root);
-    return withPublishedIndex(project.root,()=>readPublishedMemories(project.root,{query,qualityStatus,lifecycleStatus:"all",layer:"all",owner:"any",summaryOnly:true,offset,limit}).items.map(memory=>publishedDesktopMemory(project.root,memory)));
-  }
   const requestStarted = performance.now();
   return projectOperation(project.root, () => {
     const workStarted = performance.now();
@@ -1268,14 +1251,6 @@ async function searchMemories(
 }
 
 async function memoryDetail(project: WatchedProject, id: string) {
-  if(retrievalEnabled()) {
-    scheduleRetrieval(project.root);
-    return withPublishedIndex(project.root,()=>{
-      const memory=readPublishedDetail(project.root,id);
-      if(!memory) throw new DesktopServiceError("not-found","That memory is no longer available.");
-      return publishedDesktopMemory(project.root,memory);
-    });
-  }
   return projectOperation(project.root, () => {
     const store = openConfiguredMemoryStore(project.root);
     store.init();
@@ -1325,10 +1300,6 @@ async function resolveDesktopMemoryReview(
 function desktopMemory(store: ReturnType<typeof openConfiguredMemoryStore>, memory: MemorySearchResult): DesktopMemory {
   return desktopMemoryActions(memory,isPeerLayer(store,memory.layer));
 }
-function publishedDesktopMemory(root:string,memory:MemorySearchResult):DesktopMemory {
-  const peer=withPublishedIndex(root,(_db,_p,prepare)=> (prepare("select peer from records where category=? and id=?").get(memory.kind,memory.id) as {peer:number}|undefined)?.peer===1);
-  return desktopMemoryActions(memory,peer);
-}
 function desktopMemoryActions(memory:MemorySearchResult,peer:boolean):DesktopMemory {
   const presentation=presentMemory(memory,peer);
   const actions: DesktopMemory["reviewActions"] = [];
@@ -1373,7 +1344,6 @@ async function desktopKnowledgeMutation<T extends DesktopResult>(root:string,wri
   try {
     // Writes stay outside the read cache: it must never span a canonical mutation.
     const result=await canonicalDesktopStore(root,write);
-    if(retrievalEnabled()) scheduleRetrieval(root);
     try { if(binding(root)?.enabled) requestAutomaticSync(root); }
     catch(error) { recordUnexpectedDesktopError(error,"topic-sync-request"); }
     return result;
@@ -1381,11 +1351,5 @@ async function desktopKnowledgeMutation<T extends DesktopResult>(root:string,wri
 }
 
 function desktopKnowledgeRead<T extends DesktopResult>(root:string,read:(data:KnowledgeSnapshot)=>T):T|Promise<T>{
-  if(!retrievalEnabled())return canonicalDesktopRead(root,store=>read(readMemoryKnowledge(store)));
-  scheduleRetrieval(root);return withPublishedIndex(root,(db,p)=>{
-    if(p.format!==3)throw new DesktopServiceError("busy","Memory index is preparing; retry shortly");
-    const row=db.prepare("select payload from memory_knowledge where id=1").get() as {payload:string}|undefined;
-    if(!row)throw new DesktopServiceError("busy","Memory index is preparing; retry shortly");
-    return read(JSON.parse(row.payload));
-  });
+  return canonicalDesktopRead(root,store=>read(readMemoryKnowledge(store)));
 }

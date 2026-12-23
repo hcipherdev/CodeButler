@@ -17,7 +17,8 @@ import {
 import { hasExactLegacyV1Signature } from "./legacy.js";
 import { assessClaim, claimText } from "./statement.js";
 import { evidenceTimes } from "./evidence-time.js";
-import { relevantCommitsAfter } from "./related-change.js";
+import { preloadRepositorySections, relevantCommitsAfter } from "./related-change.js";
+import { withReadCache } from "../retrieval/read-cache.js";
 
 /** Reviews a person made; their stale verifications still ask for a fresh look. */
 const HUMAN_REVIEW_ACTORS = new Set(["desktop", "cli"]);
@@ -247,7 +248,17 @@ export function auditMemoryQuality(
   store: MemoryStore,
   options: { fix?: boolean | undefined; now?: string | undefined } = {}
 ): MemoryAuditResult {
+  // The audit writes only quality and relations, never the commits, sources and chunks this caches.
+  // Without it every memory searches all commits again for each file it names.
+  return withReadCache(() => runQualityAudit(store, options));
+}
+
+function runQualityAudit(
+  store: MemoryStore,
+  options: { fix?: boolean | undefined; now?: string | undefined }
+): MemoryAuditResult {
   if (options.fix) store.maintainLocalQualityCache();
+  preloadRepositorySections(store);
   const now = options.now ?? new Date().toISOString();
   const population = readMemoryPopulation(store);
   const candidates = population.candidates;

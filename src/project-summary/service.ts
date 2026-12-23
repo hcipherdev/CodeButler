@@ -1,4 +1,4 @@
-import { assembleHumanSummary, selectSummaryMemories, type SummaryMemoryReader } from "./memory-sections.js";
+import { assembleHumanSummary, canonicalSummaryOrder, selectSummaryMemories, type SummaryMemoryReader } from "./memory-sections.js";
 import { GLOBAL_RULES_INSTRUCTIONS, LEGACY_GLOBAL_RULES_INSTRUCTIONS } from "../rules/match.js";
 import { atomicWrite } from "../cloud/state.js";
 import type { ProjectSetupStatus } from "../project-setup.js";
@@ -1591,7 +1591,7 @@ function fingerprintProjectSummaryInputs(input: Omit<ProjectSummaryGeneratorInpu
         docs: input.codeContext.docs,
         codeFiles: input.codeContext.codeFiles,
         inventory: input.codeContext.inventory,
-        memories: input.codeContext.memories.map(summaryMemoryFields),
+        memories: canonicalSummaryOrder(input.codeContext.memories).map(summaryMemoryFields),
         commits: input.codeContext.commits.map((commit) => ({
           hash: commit.hash,
           authoredAt: commit.authoredAt,
@@ -1628,10 +1628,52 @@ export function legacyAgentBootstrapText(fileName: "AGENTS.md" | "CLAUDE.md"): s
   ].join("\n") + "\n";
 }
 
-export const BOOTSTRAP_TEMPLATE_VERSION = 3;
+export const BOOTSTRAP_TEMPLATE_VERSION = 4;
 export interface AgentFileBaseline { templateVersion: number; contentHash: string; managedContentHash?: string }
+/** Version 3 content, kept so verified version 3 blocks upgrade without a recorded baseline. */
+function v3AgentBootstrapContent(fileName: "AGENTS.md" | "CLAUDE.md"): string {
+  return legacyAgentBootstrapText(fileName) + "\n## Global Rules\n- " + GLOBAL_RULES_INSTRUCTIONS + "\n";
+}
+/**
+ * Version 4: short, unconditional instructions with their reasons. Steps the agent must not skip are stated as
+ * requirements, and hooks (`code-butler hooks install`) enforce them when installed.
+ */
+function agentBootstrapContent(fileName: "AGENTS.md" | "CLAUDE.md"): string {
+  const agentName = fileName === "AGENTS.md" ? "Codex" : "Claude";
+  return [
+    `# ${fileName}`,
+    "",
+    `This file tells ${agentName} how to work with Code Butler in this project. Code Butler holds the project's memory (decisions, constraints, past fixes, rejected approaches) and the user's approved rules. Read them through the \`code-butler\` MCP server; git history alone misses the reasons behind the code.`,
+    "",
+    "## Required, every session",
+    "1. Before your first answer or change, call `summarize_project_brief`. Skip it only when a \"Code Butler (loaded automatically by a session-start hook)\" message is already in your context: that message is the brief.",
+    "2. Before you edit or create files, write docs, commit, run tests, add a dependency or touch env/secrets, call `get_applicable_rules` with those `actions`, the `paths` and the task, and fetch every page (`nextCursor`). Follow every rule it returns. Call it again when the task or the paths change.",
+    "3. If a Code Butler hook blocks a tool call, do what its message says, then retry. Do not work around it with another tool.",
+    "4. If the `code-butler` tools are missing, look for them with tool discovery (`code-butler`, `current_project`). If they are still unavailable, stop and tell the user before doing any work.",
+    "",
+    "## Never",
+    "- Never edit files under `.code-butler/` or open its SQLite database. Use the MCP tools or the `code-butler` CLI; direct writes corrupt the memory index.",
+    "- Global rules require user approval. Never create, edit, delete, enable or resolve rules or their files. When the user asks for a project rule, call `propose_project_rule` and tell them to approve it in Code Butler Desktop or the CLI.",
+    "- Never copy memories into this file. They go stale here; retrieve them when needed.",
+    "",
+    "## Which tool to call",
+    "| When | Call |",
+    "|---|---|",
+    "| \"Where were we?\", \"continue\", or after compaction | `summarize_active_context`, then `search_temporary_memory` for details |",
+    "| Why code is the way it is: decisions, constraints, bug fixes, rejected approaches | `find_memories`, `search_project_memory` |",
+    "| History of one file | `explain_code_change`; `investigate_project_history` only if it stays unclear |",
+    "| What changed recently and why | `summarize_project_state`, then `summarize_recent_activity` (last 3 days); git only to confirm |",
+    "| The user says remember, save or note something | `current_project`, then `remember_project_memory`, then confirm with `find_memories` |",
+    "| You need ingestion finished before reading | `sync_project_memory` |",
+    "",
+    "## Reading memory correctly",
+    "- Memories record the past. Current user instructions and approved rules override them.",
+    "- Keep each memory's scope (platform, branch, environment). Check it matches the current task before you apply it.",
+    "- The narrative summary is `.code-butler/project-summary.md`; refresh it with `code-butler project-summary refresh`."
+  ].join("\n") + "\n";
+}
 export function agentBootstrapText(fileName: "AGENTS.md" | "CLAUDE.md"): string {
-  const content = legacyAgentBootstrapText(fileName) + "\n## Global Rules\n- " + GLOBAL_RULES_INSTRUCTIONS + "\n";
+  const content = agentBootstrapContent(fileName);
   const hash = hashBytes(Buffer.from(content));
   return `<!-- code-butler:begin v=${BOOTSTRAP_TEMPLATE_VERSION} sha256=${hash} -->\n${content}<!-- code-butler:end -->\n`;
 }
@@ -1645,8 +1687,11 @@ export function upgradeAgentBootstraps(root: string, baselines: Record<string, A
     let next: string | undefined;
     const block = /<!-- code-butler:begin v=(\d+) sha256=([a-f0-9]{64}) -->\n([\s\S]*?)<!-- code-butler:end -->\n?/.exec(current);
     const desiredBlockHash = /sha256=([a-f0-9]{64})/.exec(desired)![1]!;
-    const previousBlockHash = hashBytes(Buffer.from(legacyAgentBootstrapText(name) + "\n## Global Rules\n- " + LEGACY_GLOBAL_RULES_INSTRUCTIONS + "\n"));
-    if (block && current.split("<!-- code-butler:begin").length === 2 && hashBytes(Buffer.from(block[3]!)) === block[2] && (block[2] === desiredBlockHash || block[2] === previousBlockHash || block[2] === baselines[name]?.managedContentHash)) next = current.replace(block[0], desired);
+    const previousBlockHashes = [
+      hashBytes(Buffer.from(legacyAgentBootstrapText(name) + "\n## Global Rules\n- " + LEGACY_GLOBAL_RULES_INSTRUCTIONS + "\n")),
+      hashBytes(Buffer.from(v3AgentBootstrapContent(name)))
+    ];
+    if (block && current.split("<!-- code-butler:begin").length === 2 && hashBytes(Buffer.from(block[3]!)) === block[2] && (block[2] === desiredBlockHash || previousBlockHashes.includes(block[2]!) || block[2] === baselines[name]?.managedContentHash)) next = current.replace(block[0], desired);
     else if (current === legacyAgentBootstrapText(name) || current === legacyAgentBootstrapText(name).replace(/\n/g, "\r\n") || baselines[name]?.contentHash === hashBytes(Buffer.from(current))) next = desired;
     if (next === undefined) { customized.push(name); continue; }
     if (next !== current) {

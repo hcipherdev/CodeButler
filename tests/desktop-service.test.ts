@@ -69,7 +69,6 @@ describe("desktop engine contract", () => {
 
 
   it("does not promise a daily AI review when the review model runs only when a person starts it", async () => {
-    vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", "legacy");
     await handleDesktopRequest({ version: 1, action: "projects.add", root }, addOptions);
     const cliPath = join(directory, "claude-fixture");
     // The overview checks whether the configured CLI exists without invoking it.
@@ -84,7 +83,6 @@ describe("desktop engine contract", () => {
   });
 
   it("lets a person check an expiry pass from the overview and restore it, then stops offering it", async () => {
-    vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", "legacy");
     await handleDesktopRequest({ version: 1, action: "projects.add", root }, addOptions);
     const later = (days: number) => new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
     const store = openConfiguredMemoryStore(root);
@@ -118,7 +116,6 @@ describe("desktop engine contract", () => {
   });
 
   it("serves tier pages and working actions through the default desktop engine", async () => {
-    vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", "legacy");
     await handleDesktopRequest({ version: 1, action: "projects.add", root }, addOptions);
     const store = openConfiguredMemoryStore(root);
     store.init();
@@ -153,7 +150,6 @@ describe("desktop engine contract", () => {
   });
 
   it("matches the tier index without materializing it for the overview", async () => {
-    vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", "legacy");
     registerWatchedProject(root);
     const peer = "device:11111111-1111-4111-8111-111111111111";
     const store = openConfiguredMemoryStore(root);
@@ -199,7 +195,6 @@ describe("desktop engine contract", () => {
   });
 
   it("skips freshness and narrative checks while the project gate is occupied", async () => {
-    vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", "legacy");
     registerWatchedProject(root);
     let release!: () => void;
     const holding = withProjectGate(root, () => new Promise<void>(resolve => { release = resolve; }));

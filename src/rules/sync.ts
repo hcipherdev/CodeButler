@@ -16,7 +16,8 @@ import { activeGlobalWatcher, automaticSyncStatus, AutomaticSyncOwner, requestAu
 import { atomicJson, binding, ensureCheckoutId, readJson, saveBinding, stateDirectory, type Binding } from "../cloud/state.js";
 import { readEncryptedCache, saveEncryptedCache } from "../cloud/encrypted-coordinator.js";
 import { assertRulesBinding, globalRulesProjectId, globalRulesRoot } from "./identity.js";
-import { captureRulesFiles, ensureGlobalRulesRoot, prepareGlobalRulesDirectory, listRules, recoverRulesApply, replaceRulesFiles, StaleRuleError } from "./store.js";
+import { ensureGlobalRulesRoot } from "./global-root.js";
+import { captureRulesFiles, prepareGlobalRulesDirectory, listRules, recoverRulesApply, replaceRulesFiles, StaleRuleError } from "./store.js";
 import { contentHash, decodeRulesFiles, encodeRulesFiles, filesRevision, mergeRules, type RuleFiles } from "./merge.js";
 import { attestationFilesFromBundle, captureGlobalRulesSnapshot, rulesFilesFromBundle, withRulesFiles } from "./snapshot.js";
 import { decodeAttestationFiles, encodeAttestationFiles, mergeAttestations } from "./attestation-ledger.js";

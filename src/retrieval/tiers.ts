@@ -10,7 +10,19 @@ import { canonicalRevisionParts, revisionCached } from "./canonical-revision.js"
 import { trustDisplayStatus } from "../memory/review-state.js";
 import { withReadCache } from "./read-cache.js";
 import type { MemorySearchResult, TemporaryMemory, MemoryQualityStatus } from "../types.js";
-import { withPublishedIndex, freshness, RetrievalUnavailableError, type RetrievalFreshness, type Publication } from "./index.js";
+/** Which canonical revision a page was read at, so the desktop can tell when a cursor went stale. */
+export interface RetrievalFreshness {
+    revision: string;
+    indexedAt: string;
+    refreshing: boolean;
+    evaluatedAt?: string;
+    nextExpiryAt?: string;
+    error?: string;
+}
+interface CanonicalSnapshot {
+    revision: string;
+    indexedAt: string;
+}
 export type MemoryTier = "working" | "candidates" | "durable" | "verified";
 export type MemoryReach = "all" | "project" | "device" | "branch" | "branch_device";
 export interface TierInput {
@@ -92,18 +104,13 @@ function predicate(input: TierInput, now: string): {
     }
     return { sql: clauses.join(" and "), params };
 }
-function requireFormat(p: Publication): void {
-    if (p.format !== 3)
-        throw new RetrievalUnavailableError("Memory index is upgrading. Retry shortly.");
-}
 function count(db: DatabaseSync, input: TierInput, now: string): number {
     const where = predicate(input, now);
     return Number((db.prepare("select count(*) n from records r where " + where.sql).get(...where.params) as {
         n: number;
     }).n);
 }
-function snapshot(db: DatabaseSync, root: string, p: Publication, now: string, input:TierInput={}) {
-    requireFormat(p);
+function snapshot(db: DatabaseSync, p: CanonicalSnapshot, now: string, input:TierInput={}) {
     const row = db.prepare("select min(expires) expiry from records where category='temporary' and expires>?").get(now) as {
         expiry: string | null;
     };
@@ -120,16 +127,10 @@ function snapshot(db: DatabaseSync, root: string, p: Publication, now: string, i
     const knowledge=db.prepare("select payload from memory_knowledge where id=1").get() as {payload:string}|undefined;
     const movement7d=knowledge ? memoryMovement(JSON.parse(knowledge.payload) as KnowledgeSnapshot,input,now) : undefined;
     const nextExpiryAt=[row.expiry,movement7d?.nextChangeAt].filter((at):at is string=>!!at).sort()[0];
-    return { counts, ...(movement7d ? {movement7d} : {}), freshness: { ...freshness(root, p), evaluatedAt: now, ...(nextExpiryAt ? { nextExpiryAt } : {}) } };
+    return { counts, ...(movement7d ? {movement7d} : {}), freshness: { revision: p.revision, indexedAt: p.indexedAt, refreshing: false, evaluatedAt: now, ...(nextExpiryAt ? { nextExpiryAt } : {}) } };
 }
-export function readPublishedTiers(root: string, now = new Date().toISOString()) {
-    return withPublishedIndex(root, (db, p) => snapshot(db, root, p, now));
-}
-export function readPublishedTierPage(root: string, input: TierInput = {}, now = new Date().toISOString()): TierPage {
-    return withPublishedIndex(root, (db, p) => tierPage(db, root, p, input, now));
-}
-function tierPage(db: DatabaseSync, root: string, p: Publication, input: TierInput, now: string): TierPage {
-    const state = snapshot(db, root, p, now, input);
+function tierPage(db: DatabaseSync, p: CanonicalSnapshot, input: TierInput, now: string): TierPage {
+    const state = snapshot(db, p, now, input);
     const where = predicate(input, now);
     const limit = Math.max(1, Math.min(100, Math.floor(input.limit ?? 50)));
     const digest = createHash("sha256").update(JSON.stringify({ ...input, cursor: undefined })).digest("hex");
@@ -160,25 +161,15 @@ function tierPage(db: DatabaseSync, root: string, p: Publication, input: TierInp
     const nextCursor = rows.length > limit ? Buffer.from(JSON.stringify({ revision: p.revision, digest, offset: offset + limit, evaluatedAt: now, nextExpiryAt: state.freshness.nextExpiryAt })).toString("base64url") : undefined;
     return { ...state, items: rows.slice(0, limit).map(r => JSON.parse(r.payload)), total: count(db, input, now), ...(nextCursor ? { nextCursor } : {}) };
 }
-export function readPublishedWorkingDetail(root: string, id: string, now = new Date().toISOString()): WorkingMemory | undefined {
-    return withPublishedIndex(root, (db, p) => {
-        requireFormat(p);
-        const row = db.prepare("select payload from records where category='temporary' and id=? and expires>?").get(id, now) as {
-            payload: string;
-        } | undefined;
-        return row ? JSON.parse(row.payload) : undefined;
-    });
-}
-/** Legacy desktop reads use the same predicates without enabling published retrieval. */
+/** Desktop tier pages: one in-memory index per canonical revision, filtered with the predicates above. */
 export function readCanonicalTierPage(store: MemoryStore, input: TierInput = {}, now = new Date().toISOString()): TierPage {
     const ownsSnapshot = !store.db.isTransaction;
     if (ownsSnapshot)
         store.db.exec("begin");
     try {
-        const publication = canonicalPublication(store, now);
+        const revision = canonicalSnapshot(store, now);
         const finish = (db: DatabaseSync): TierPage => {
-            const page = tierPage(db, store.paths.rootDir, publication, input, now);
-            return { ...page, freshness: { ...page.freshness, refreshing: false } };
+            return tierPage(db, revision, input, now);
         };
         // Inside a caller's transaction a rollback can reuse a change sequence for different rows,
         // so only a snapshot this read owns may be served from or stored in the cache.
@@ -187,7 +178,7 @@ export function readCanonicalTierPage(store: MemoryStore, input: TierInput = {},
             try { return finish(db); }
             finally { db.close(); }
         }
-        return finish(cachedCanonicalIndex(store, publication.revision, now));
+        return finish(cachedCanonicalIndex(store, revision.revision, now));
     }
     finally {
         if (ownsSnapshot)
@@ -260,12 +251,12 @@ function buildCanonicalIndex(store: MemoryStore, now: string): DatabaseSync {
         throw error;
     }
 }
-function canonicalPublication(store: MemoryStore, now: string): Publication {
+function canonicalSnapshot(store: MemoryStore, now: string): CanonicalSnapshot {
     const { identity, sequence, policy } = canonicalRevisionParts(store);
-    return { format: 3, identity, sequence, policy, epoch: "canonical", indexedAt: now, revision: identity + ":" + sequence + ":" + policy, health: {}, summary: {} };
+    return { indexedAt: now, revision: identity + ":" + sequence + ":" + policy };
 }
 export function readCanonicalFreshness(store: MemoryStore, now = new Date().toISOString()): RetrievalFreshness {
-    const p = canonicalPublication(store, now);
+    const p = canonicalSnapshot(store, now);
     const row = store.db.prepare("select min(expires_at) expiry from temporary_memories where project_id=? and expires_at>?").get(store.paths.rootDir, now) as {
         expiry: string | null;
     };

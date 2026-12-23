@@ -3,8 +3,6 @@ import { withAiTrigger } from "./ai/usage.js";
 import { buildRuleGuidance, getApplicableRules, RULES_INSTRUCTIONS } from "./rules/match.js";
 import { inspectProjectRules, proposeProjectRule } from "./rules/project-rules.js";
 import { recordAttestation, type RecordAttestationInput } from "./rules/attestations.js";
-import { retrievalEnabled } from "./retrieval/paths.js";
-import { createPublishedMemoryServer } from "./retrieval/mcp.js";
 import { localCloudChangeStamp, projectOperation, startCloudScheduler, type CloudScheduler } from "./cloud/client.js";
 import { releaseProjectGateDuring } from "./cloud/gate.js";
 import { automaticSyncStatus, requestLocalChangeSync } from "./cloud/sync-owner.js";
@@ -121,7 +119,6 @@ export async function createProjectMemoryServer(
   assertMcpProjectAvailable(rootDir, options.autoInit);
   // Keep pre-handshake checks limited to storage; bad visible artifacts are reported by post-handshake setup.
   validateProjectSetupPaths(rootDir, false);
-  if(retrievalEnabled()) return createPublishedMemoryServer(rootDir,options);
   const pending = new Set<Promise<unknown>>();
   const setupAbort = new AbortController();
   const setupOptions = { ...options.setupOptions, signal: setupAbort.signal };

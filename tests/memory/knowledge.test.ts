@@ -1,4 +1,4 @@
-// Tests schema-24 migration, atomic memory events, lifecycle privacy, topic rules, and published parity.
+// Tests schema-24 migration, atomic memory events, lifecycle privacy, topic rules, and tier movement in src/memory/knowledge.ts and src/retrieval/tiers.ts.
 import { afterEach, describe, expect, it } from "vitest";
 import { openMemoryStore } from "../../src/storage/store.js";
 import { initializeSchema, SCHEMA_MIGRATIONS } from "../../src/storage/migrations.js";
@@ -13,12 +13,10 @@ import { updateMemoryLayer } from "../../src/memory/layer-service.js";
 import { memoryHistory, memoryMovement, recordMemoryEvent } from "../../src/memory/events.js";
 import { readMemoryKnowledge } from "../../src/memory/knowledge.js";
 import { previewHandbookTopic, readHandbook, readHandbookTopic, resolveTopics, saveMemoryTopic, setTopicMembership, suggestHandbookTopics } from "../../src/memory/topics.js";
-import { publishRetrieval, closeRetrievalReaders, withPublishedIndex } from "../../src/retrieval/index.js";
-import { readCanonicalTierPage, readPublishedTierPage } from "../../src/retrieval/tiers.js";
+import { readCanonicalTierPage } from "../../src/retrieval/tiers.js";
 import { makeTempDir, cleanupTempDir } from "../helpers/temp.js";
 const stores: ReturnType<typeof openMemoryStore>[] = [], roots: string[] = [];
 afterEach(() => {
-    closeRetrievalReaders();
     for (const s of stores.splice(0))
         s.close();
     for (const r of roots.splice(0))
@@ -95,19 +93,18 @@ describe("memory events and migration", () => {
         recordMemoryEvent(store.db, store.contentPolicy, { kind: "replaced", memoryId: durable.id, category: "promoted", layer: "core", at, key: "device-b-same-fact" });
         expect(memoryMovement(readMemoryKnowledge(store), {}, time())).toMatchObject({ replaced: 1 });
     });
-    it("ages activity without publication and applies reach and ownership filters", () => {
+    it("ages activity without a canonical change and applies reach and ownership filters", () => {
         const { root, store } = fixture();
         const m = save(store, "Keep branch decisions scoped.", [], "branch:topic").memory!;
         const old = time(-8), recent = time(-2), now = time();
         store.db.prepare("update memory_events set occurred_at=? where kind='coverage'").run(old);
         store.db.prepare("update memory_events set occurred_at=? where kind='made_durable'").run(recent);
-        publishRetrieval(store, root, "test");
-        const page = readPublishedTierPage(root, { reach: "branch" }, now);
+        const page = readCanonicalTierPage(store, { reach: "branch" }, now);
         expect(page.movement7d).toMatchObject({ madeDurable: 1, partialSharingHistory: false });
         expect(page.freshness.nextExpiryAt).toBeDefined();
-        expect(readPublishedTierPage(root, { reach: "project" }, now).movement7d?.madeDurable).toBe(0);
-        expect(readPublishedTierPage(root, { reach: "branch" }, time(6)).movement7d?.madeDurable).toBe(0);
-        expect(readPublishedTierPage(root, { reach: "branch" }, time(6)).freshness.revision).toBe(page.freshness.revision);
+        expect(readCanonicalTierPage(store, { reach: "project" }, now).movement7d?.madeDurable).toBe(0);
+        expect(readCanonicalTierPage(store, { reach: "branch" }, time(6)).movement7d?.madeDurable).toBe(0);
+        expect(readCanonicalTierPage(store, { reach: "branch" }, time(6)).freshness.revision).toBe(page.freshness.revision);
         const snapshot = readMemoryKnowledge(store);
         snapshot.peerLayers.push(m.layer!);
         expect(memoryMovement(snapshot, { owner: "self" }, now).madeDurable).toBe(0);
@@ -242,22 +239,5 @@ describe("confirmed handbook topics", () => {
         expect(resolved.conflicted).toBe(false);
         saveMemoryTopic(store, { id: resolved.id, name: resolved.name, prefixes: resolved.prefixes, expectedRevisions: resolved.heads, deleted: true });
         expect(readHandbook(readMemoryKnowledge(store)).topics).toHaveLength(0);
-    });
-    it("publishes the same memberships, movement and histories as canonical reads", () => {
-        const { root, store } = fixture();
-        const m = save(store, "Keep encryption metadata versioned.", ["src/cloud/vault.ts"]).memory!;
-        saveMemoryTopic(store, { name: "Vault", prefixes: ["src/cloud"] });
-        publishRetrieval(store, root, "test");
-        const canonical = readMemoryKnowledge(store);
-        withPublishedIndex(root, db => {
-            const row = db.prepare("select payload from memory_knowledge where id=1").get() as {
-                payload: string;
-            };
-            const data = JSON.parse(row.payload);
-            expect(readHandbook(data)).toEqual(readHandbook(canonical));
-            expect(memoryHistory(data, m.id, "promoted")).toEqual(memoryHistory(canonical, m.id, "promoted"));
-        });
-        const at = time();
-        expect(readPublishedTierPage(root, {}, at).movement7d).toEqual(readCanonicalTierPage(store, {}, at).movement7d);
     });
 });

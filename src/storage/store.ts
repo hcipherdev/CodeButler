@@ -1,5 +1,5 @@
 import { registerDatabaseHandle } from "../cloud/gate.js";
-import { cachedRead, hasCachedRead } from "../retrieval/read-cache.js";
+import { cachedRead, hasCachedRead, withReadCache } from "../retrieval/read-cache.js";
 import { revisionCached } from "../retrieval/canonical-revision.js";
 import { stateDirectory } from "../cloud/state.js";
 import { normalizeScope, parseScope, sanitizeScope, scopeKey, assessApplicability } from "../memory/scope.js";
@@ -24,6 +24,8 @@ import { DatabaseSync } from "node:sqlite";
 
 import { claimText, createStatement, memoryContentText, parseStatement } from "../memory/statement.js";
 import { countMatchedTerms, queryTermsFor, type MemoryQueryMatch } from "../search/query-terms.js";
+import { rankableQueryTerms } from "../search/memory-text-index.js";
+import { dropStoredMemoryIndex, rankStoredMemories } from "./memory-word-index.js";
 import { searchExcludedPathSql } from "../sources/sensitive-path.js";
 import { presentMemory } from "../memory/presentation.js";
 import { parseMemoryOrigin, sanitizeMemoryOrigin } from "../memory/origin.js";
@@ -876,6 +878,7 @@ export function openMemoryStore(rootDir: string, options: OpenMemoryStoreOptions
       if (busy) throw new MemoryStoreCheckpointBusyError(
         "Cannot safely close Code Butler memory database: another SQLite reader prevented WAL checkpointing. Close the reader and retry before committing or syncing this project."
       );
+      dropStoredMemoryIndex(db);
       try { localDb.close(); } finally { try { db.close(); } finally { closed = true; releaseHandle(); } }
     },
     beginOperation(input) {
@@ -2008,73 +2011,117 @@ export function openMemoryStore(rootDir: string, options: OpenMemoryStoreOptions
       return row ? withResolvedQuality(store, "candidate", memoryCandidateFromRow(row)) : undefined;
     },
     listMemoryCandidates(input = {}) {
-      const layer = layerSqlPredicate(input.layer, input.owner, importedPeerLayers(db));
-      const rows = db
-        .prepare(
-          `select scope_json, scope_key, layer, origin_json, statement_json, id, type, title, summary, reason, confidence, evidence_json, related_files_json,
-                  dedupe_key, promotion_state, promoted_memory_id,
-                  created_at, updated_at
-           from memory_candidates
-           ${layer.clause}
-           order by updated_at desc, created_at desc, rowid desc`
-        )
-        .iterate(...layer.parameters) as unknown as Iterable<MemoryCandidateRow>;
-      const matches: MemoryCandidate[] = [];
-      const limit = input.limit === null ? Infinity : normalizeLimit(input.limit);
-      const terms = queryTermsFor(input.query, input.match);
-      const counts = new Map<string, number>();
-      for (const row of rows) {
-        if (input.type && row.type !== input.type) continue;
-        if (input.promotionState && row.promotion_state !== input.promotionState) continue;
-        const candidate = withResolvedQuality(store, "candidate", memoryCandidateFromRow(row));
-        if (!matchesQualityStatus(candidate.qualityStatus, input.qualityStatus)) continue;
-        if (!matchesLayerFilter(candidate.layer, input.layer)) continue;
-        if (terms) {
-          const matched = countMatchedTerms(memoryQueryHaystack(candidate), terms);
-          if (matched === 0) continue;
-          counts.set(candidate.id, matched);
-        } else if (!matchesMemoryQuery(candidate, input.query)) continue;
-        if (input.excludeTerminalReviews && effectiveTerminalMemoryReview(store, "candidate", candidate) !== undefined) continue;
-        matches.push(candidate);
-        // Ranked term queries must see every match before the best ones can be cut to the limit.
-        if (!terms && matches.length >= limit) break;
-      }
-      return terms ? rankByMatchedTerms(matches, counts).slice(0, limit) : matches;
+      // Resolving quality reads commits and sources that many memories share.
+      return withReadCache(() => {
+        const layer = layerSqlPredicate(input.layer, input.owner, importedPeerLayers(db));
+        const limit = input.limit === null ? Infinity : normalizeLimit(input.limit);
+        const ranked = rankedQuery(input);
+        // The word index holds live candidates only; other promotion states keep the scan.
+        if (ranked !== undefined && (input.promotionState === undefined || input.promotionState === "candidate")) {
+          const ranking = rankStoredMemories(db, "candidate", ranked);
+          const rows = readRowsByIds<MemoryCandidateRow>(db, "memory_candidates", CANDIDATE_COLUMNS, ranking.map((item) => item.id), layer);
+          // Equal ranks fall back to the unranked list's recency order.
+          const order = ranking.filter((item) => rows.has(item.id)).sort((left, right) => left.rank - right.rank ||
+            recencyOrder(rows.get(left.id)!.updated_at, rows.get(right.id)!.updated_at, rows.get(left.id)!.created_at, rows.get(right.id)!.created_at));
+          const matches: MemoryCandidate[] = [];
+          for (const { id, matched } of order) {
+            const row = rows.get(id);
+            if (!row || row.promotion_state !== "candidate") continue;
+            if (input.type && row.type !== input.type) continue;
+            const candidate = withResolvedQuality(store, "candidate", memoryCandidateFromRow(row));
+            if (!matchesQualityStatus(candidate.qualityStatus, input.qualityStatus)) continue;
+            if (!matchesLayerFilter(candidate.layer, input.layer)) continue;
+            if (input.excludeTerminalReviews && effectiveTerminalMemoryReview(store, "candidate", candidate) !== undefined) continue;
+            rankedMatches.set(candidate, matched);
+            matches.push(candidate);
+            if (matches.length >= limit) break;
+          }
+          return matches;
+        }
+        const rows = db
+          .prepare(
+            `select ${CANDIDATE_COLUMNS}
+             from memory_candidates
+             ${layer.clause}
+             order by updated_at desc, created_at desc, rowid desc`
+          )
+          .iterate(...layer.parameters) as unknown as Iterable<MemoryCandidateRow>;
+        const matches: MemoryCandidate[] = [];
+        const terms = queryTermsFor(input.query, input.match);
+        const counts = new Map<string, number>();
+        for (const row of rows) {
+          if (input.type && row.type !== input.type) continue;
+          if (input.promotionState && row.promotion_state !== input.promotionState) continue;
+          const candidate = withResolvedQuality(store, "candidate", memoryCandidateFromRow(row));
+          if (!matchesQualityStatus(candidate.qualityStatus, input.qualityStatus)) continue;
+          if (!matchesLayerFilter(candidate.layer, input.layer)) continue;
+          if (terms) {
+            const matched = countMatchedTerms(memoryQueryHaystack(candidate), terms);
+            if (matched === 0) continue;
+            counts.set(candidate.id, matched);
+          } else if (!matchesMemoryQuery(candidate, input.query)) continue;
+          if (input.excludeTerminalReviews && effectiveTerminalMemoryReview(store, "candidate", candidate) !== undefined) continue;
+          matches.push(candidate);
+          // Ranked term queries must see every match before the best ones can be cut to the limit.
+          if (!terms && matches.length >= limit) break;
+        }
+        return terms ? rankByMatchedTerms(matches, counts).slice(0, limit) : matches;
+      });
     },
     listMemories(input = {}) {
-      if (input.status === "candidate") return [];
-      const layer = layerSqlPredicate(input.layer, input.owner, importedPeerLayers(db));
-      const rows = db
-        .prepare(
-          `select scope_json, scope_key, layer, origin_json, statement_json, id, type, title, summary, reason, confidence, evidence_json, related_files_json,
-                  dedupe_key, source,
-                  subject_key, lifecycle_status, valid_from, valid_until, status_reason, status_changed_at,
-                  lifecycle_generation,
-                  created_at, promoted_at
-           from memories
-           ${layer.clause}
-           order by promoted_at desc, created_at desc`
-        )
-        .iterate(...layer.parameters) as unknown as Iterable<MemoryRow>;
-      const matches: DurableMemory[] = [];
-      const limit = input.limit === null ? Infinity : normalizeLimit(input.limit);
-      const terms = queryTermsFor(input.query, input.match);
-      const counts = new Map<string, number>();
-      for (const row of rows) {
-        if (input.type && row.type !== input.type) continue;
-        if (!matchesLifecycleStatus(row.lifecycle_status, input.lifecycleStatus)) continue;
-        const memory = withResolvedQuality(store, "promoted", memoryFromRow(row));
-        if (!matchesQualityStatus(memory.qualityStatus, input.qualityStatus)) continue;
-        if (!matchesLayerFilter(memory.layer, input.layer)) continue;
-        if (terms) {
-          const matched = countMatchedTerms(memoryQueryHaystack(memory), terms);
-          if (matched === 0) continue;
-          counts.set(memory.id, matched);
-        } else if (!matchesMemoryQuery(memory, input.query)) continue;
-        matches.push(memory);
-        if (!terms && matches.length >= limit) break;
-      }
-      return terms ? rankByMatchedTerms(matches, counts).slice(0, limit) : matches;
+      // Resolving quality reads commits and sources that many memories share.
+      return withReadCache(() => {
+        if (input.status === "candidate") return [];
+        const layer = layerSqlPredicate(input.layer, input.owner, importedPeerLayers(db));
+        const limit = input.limit === null ? Infinity : normalizeLimit(input.limit);
+        const ranked = rankedQuery(input);
+        if (ranked !== undefined) {
+          const ranking = rankStoredMemories(db, "promoted", ranked);
+          const rows = readRowsByIds<MemoryRow>(db, "memories", MEMORY_COLUMNS, ranking.map((item) => item.id), layer);
+          const order = ranking.filter((item) => rows.has(item.id)).sort((left, right) => left.rank - right.rank ||
+            recencyOrder(rows.get(left.id)!.promoted_at, rows.get(right.id)!.promoted_at, rows.get(left.id)!.created_at, rows.get(right.id)!.created_at));
+          const matches: DurableMemory[] = [];
+          for (const { id, matched } of order) {
+            const row = rows.get(id);
+            if (!row) continue;
+            if (input.type && row.type !== input.type) continue;
+            if (!matchesLifecycleStatus(row.lifecycle_status, input.lifecycleStatus)) continue;
+            const memory = withResolvedQuality(store, "promoted", memoryFromRow(row));
+            if (!matchesQualityStatus(memory.qualityStatus, input.qualityStatus)) continue;
+            if (!matchesLayerFilter(memory.layer, input.layer)) continue;
+            rankedMatches.set(memory, matched);
+            matches.push(memory);
+            if (matches.length >= limit) break;
+          }
+          return matches;
+        }
+        const rows = db
+          .prepare(
+            `select ${MEMORY_COLUMNS}
+             from memories
+             ${layer.clause}
+             order by promoted_at desc, created_at desc`
+          )
+          .iterate(...layer.parameters) as unknown as Iterable<MemoryRow>;
+        const matches: DurableMemory[] = [];
+        const terms = queryTermsFor(input.query, input.match);
+        const counts = new Map<string, number>();
+        for (const row of rows) {
+          if (input.type && row.type !== input.type) continue;
+          if (!matchesLifecycleStatus(row.lifecycle_status, input.lifecycleStatus)) continue;
+          const memory = withResolvedQuality(store, "promoted", memoryFromRow(row));
+          if (!matchesQualityStatus(memory.qualityStatus, input.qualityStatus)) continue;
+          if (!matchesLayerFilter(memory.layer, input.layer)) continue;
+          if (terms) {
+            const matched = countMatchedTerms(memoryQueryHaystack(memory), terms);
+            if (matched === 0) continue;
+            counts.set(memory.id, matched);
+          } else if (!matchesMemoryQuery(memory, input.query)) continue;
+          matches.push(memory);
+          if (!terms && matches.length >= limit) break;
+        }
+        return terms ? rankByMatchedTerms(matches, counts).slice(0, limit) : matches;
+      });
     },
     updateMemoryQuality(kind, id, quality) {
       id = contentPolicy.identifier(id);
@@ -2326,7 +2373,7 @@ export function openMemoryStore(rootDir: string, options: OpenMemoryStoreOptions
             ? memorySearchSummaryResult(store, kind, memory)
             : memorySearchResult(store, kind, memory);
           return terms
-            ? { ...result, match: { terms: terms.length, matched: countMatchedTerms(memoryQueryHaystack(memory), terms) } }
+            ? { ...result, match: { terms: terms.length, matched: rankedMatches.get(memory) ?? countMatchedTerms(memoryQueryHaystack(memory), terms) } }
             : result;
         });
     },
@@ -3150,6 +3197,45 @@ function rebuildCommitRelations(db: DatabaseSync, commit: CommitRecord): void {
   }
 }
 
+const MEMORY_COLUMNS = `scope_json, scope_key, layer, origin_json, statement_json, id, type, title, summary, reason, confidence, evidence_json, related_files_json,
+                  dedupe_key, source,
+                  subject_key, lifecycle_status, valid_from, valid_until, status_reason, status_changed_at,
+                  lifecycle_generation,
+                  created_at, promoted_at`;
+const CANDIDATE_COLUMNS = `scope_json, scope_key, layer, origin_json, statement_json, id, type, title, summary, reason, confidence, evidence_json, related_files_json,
+                  dedupe_key, promotion_state, promoted_memory_id,
+                  created_at, updated_at`;
+
+/** Newest first by a primary then a secondary timestamp, like the unranked list order. */
+function recencyOrder(leftPrimary: string, rightPrimary: string, leftSecondary: string, rightSecondary: string): number {
+  return rightPrimary.localeCompare(leftPrimary) || rightSecondary.localeCompare(leftSecondary);
+}
+
+/** How many query terms each ranked memory matched, read back when its search result reports the match. */
+const rankedMatches = new WeakMap<object, number>();
+
+/** The query to rank by word, for term-mode searches with at least one searchable term. */
+function rankedQuery(input: { query?: string | undefined; match?: MemoryQueryMatch | undefined }): string | undefined {
+  return input.match === "terms" && input.query !== undefined && rankableQueryTerms(input.query).length > 0 ? input.query : undefined;
+}
+
+function readRowsByIds<Row extends { id: string }>(
+  db: DatabaseSync,
+  table: "memories" | "memory_candidates",
+  columns: string,
+  ids: string[],
+  layer: { clause: string; parameters: string[] }
+): Map<string, Row> {
+  const rows = new Map<string, Row>();
+  const scope = layer.clause ? `${layer.clause} and` : "where";
+  for (const batch of chunked(ids, SQLITE_READ_BATCH_SIZE)) {
+    const found = db.prepare(`select ${columns} from ${table} ${scope} id in (${batch.map(() => "?").join(", ")})`)
+      .all(...layer.parameters, ...batch) as unknown as Row[];
+    for (const row of found) rows.set(row.id, row);
+  }
+  return rows;
+}
+
 function matchesMemoryQuery(
   value: Pick<MemoryCandidate, "title" | "summary" | "reason" | "relatedFiles" | "statement">,
   query?: string
@@ -3160,7 +3246,7 @@ function matchesMemoryQuery(
   return memoryQueryHaystack(value).includes(normalized);
 }
 
-// Same text the published index stores in records.text, so both engines match identically.
+// Memory text and related files, lowercased: what phrase matching and the ranking's substring rescue search.
 function memoryQueryHaystack(value: Pick<MemoryCandidate, "title" | "summary" | "reason" | "relatedFiles" | "statement">): string {
   return [memoryContentText(value), value.relatedFiles.join(" ")].join(" ").toLowerCase();
 }

@@ -288,10 +288,15 @@ and removes a file only when it is provably replaceable.
 - `memory.sqlite.recovery-*.sqlite` is pruned to the newest `recoveryBackups.maxFiles`
   among backups at least `recoveryBackups.minAgeDays` old. Automatic cloud merges
   apply the same count to their pre-merge copies immediately.
-- Pruning a SQLite backup removes its `-wal` and `-shm` sidecars. Maintenance
+- Pruning a SQLite backup removes its `-wal`, `-shm` and `-journal` sidecars. Maintenance
   also removes orphaned sidecars from timestamped backups after the same grace period.
 - `.cloud-handles/*.json` and `.cloud-owner-*` files are reaped only when the recorded
   PID is not alive.
+- Temporary files from a stopped cloud sync are removed at the start of the project's next
+  sync. These are the merge, restore and capture databases, unfinished writes, and replaced
+  files no recovery journal names. An unfinished merge keeps its copy of the database as
+  `memory.sqlite.recovery-merging-*.sqlite`; only the newest one stays. For projects that no
+  longer sync, maintenance removes the temporary files once they are 24 hours old.
 
 Preview with `code-butler maintenance status --json` or
 `code-butler maintenance prune --dry-run`; mutation requires

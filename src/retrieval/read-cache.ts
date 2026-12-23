@@ -8,6 +8,8 @@ export function withReadCache<T>(work: () => T): T {
     return cache.run(new WeakMap(), work);
 }
 export function clearReadCache(store: MemoryStore): void { cache.getStore()?.delete(store); }
+/** Whether a read-cache scope is open, so work done once for many items pays off. */
+export function hasReadCache(): boolean { return cache.getStore() !== undefined; }
 export function hasCachedRead(store: MemoryStore, key: string): boolean { return cache.getStore()?.get(store)?.has(key) === true; }
 export function cachedRead<T>(store: MemoryStore, key: string, work: () => T): T {
     const scope = cache.getStore();

@@ -1,5 +1,15 @@
+import { createHash } from "node:crypto";
 import type { MemoryStore } from "../storage/store.js";
-import { retrievalPolicy } from "./paths.js";
+import { loadProjectConfig } from "../config.js";
+import { MEMORY_QUALITY_POLICY_VERSION } from "../memory/quality-cache.js";
+
+/**
+ * Quality and privacy policy for derived reads. The trailing 2 is the retired published index's
+ * version, kept so the hash, and the maintenance revisions saved with it, stay unchanged.
+ */
+export function canonicalPolicy(root: string): string {
+    return createHash("sha256").update(JSON.stringify([MEMORY_QUALITY_POLICY_VERSION, loadProjectConfig(root).privacy, 2])).digest("hex");
+}
 
 /**
  * Triggers journal every canonical table that memory reads depend on into retrieval_changes, and the
@@ -14,7 +24,7 @@ export function canonicalRevisionParts(store: MemoryStore): { identity: string; 
     const row = store.db.prepare("select sequence from retrieval_changes where entity <> 'sync_sources' order by sequence desc limit 1").get() as {
         sequence: number;
     } | undefined;
-    return { identity, sequence: Number(row?.sequence ?? 0), policy: retrievalPolicy(store.paths.rootDir) };
+    return { identity, sequence: Number(row?.sequence ?? 0), policy: canonicalPolicy(store.paths.rootDir) };
 }
 
 export function canonicalRevision(store: MemoryStore): string {

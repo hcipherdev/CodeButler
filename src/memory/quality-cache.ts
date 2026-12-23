@@ -12,7 +12,7 @@ import type {
   MemoryQualityStatus
 } from "../types.js";
 import { assessMemoryQuality } from "./quality.js";
-import { createMemoryReviewContext, type MemoryReviewCategory } from "./review-state.js";
+import { candidatesPromotedTo, createMemoryReviewContext, type MemoryReviewCategory } from "./review-state.js";
 
 export const MEMORY_QUALITY_POLICY_VERSION = 7;
 
@@ -127,10 +127,9 @@ export function createQualityAssessmentFingerprint(
       select r.id, r.memory_id, r.action, r.reviewed_at,
              case when c.id is null then 0 else 1 end as reverted
         from memory_review_resolutions r
-        join memory_candidates m on m.id = r.memory_id and r.category = 'candidate'
         left join memory_review_resolution_compensations c on c.resolution_id = r.id
-       where m.promoted_memory_id = ?
-       order by r.reviewed_at, r.id`, memory.id) : [],
+       where r.category = 'candidate' and r.memory_id in (select value from json_each(?))
+       order by r.reviewed_at, r.id`, JSON.stringify(candidatesPromotedTo(store, memory.id))) : [],
     branchTriage: safeRows(store, `
       select memory_version, action, reviewed_at from branch_triage_reviews
        where memory_id = ? and category = ? order by reviewed_at, id`, memory.id, category),

@@ -1,18 +1,39 @@
 import type { MemoryStore } from "../storage/store.js";
-import type { MemorySearchResult } from "../types.js";
+import type { MemorySearchResult, MemoryTrustDisplayStatus } from "../types.js";
+import { lastAttentionDays } from "../memory/usage.js";
 import { assessClaim } from "../memory/statement.js";
 import { presentMemory, presentMemoryMarkdown } from "../memory/presentation.js";
 export interface SummaryMemoryReader extends Pick<MemoryStore, "readMemorySearchResultsByIds"> {
     listMemories(input?: Parameters<MemoryStore["listMemories"]>[0]):
         Array<Pick<MemorySearchResult, "id" | "type" | "summary" | "statement" | "dedupeKey" | "relatedFiles">>;
+    /** A full store also ranks by when agents last used each memory. */
+    db?: MemoryStore["db"];
 }
+
+const TRUST_ORDER: Partial<Record<MemoryTrustDisplayStatus, number>> = { human_verified: 0, ai_validated: 1, evidence_backed: 2 };
 
 export function selectSummaryMemories(store: SummaryMemoryReader): MemorySearchResult[] {
     const ids = store.listMemories({ layer: "core", lifecycleStatus: "current", qualityStatus: "active", limit: null })
         .filter(memory => (memory.type === "decision" || memory.type === "constraint") && assessClaim(memory) === "meaningful")
         .map(memory => memory.id);
+    const lastUsed = store.db ? lastAttentionDays(store.db, "promoted") : new Map<string, string>();
+    const rank = (memory: MemorySearchResult) => ({
+        trust: TRUST_ORDER[memory.displayStatus ?? memory.trust?.displayStatus ?? "evidence_backed"] ?? 3,
+        sources: new Set(memory.evidence.map(ref => ref.sourceId)).size,
+        used: lastUsed.get(memory.id) ?? ""
+    });
+    // Every eligible memory stays in the file, most important first, so condensed agent views keep the head of each section:
+    // verified before merely evidenced, then wider evidence, then recent use, then the newest.
+    const ranks = new Map<string, ReturnType<typeof rank>>();
+    const rankOf = (memory: MemorySearchResult) => ranks.get(memory.id) ?? ranks.set(memory.id, rank(memory)).get(memory.id)!;
     return store.readMemorySearchResultsByIds(ids, { lifecycleStatus: "current" })
-        .sort((a, b) => a.type.localeCompare(b.type) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+        .sort((a, b) => a.type.localeCompare(b.type) || rankOf(a).trust - rankOf(b).trust || rankOf(b).sources - rankOf(a).sources ||
+            rankOf(b).used.localeCompare(rankOf(a).used) || (b.validFrom ?? "").localeCompare(a.validFrom ?? "") || a.id.localeCompare(b.id));
+}
+
+/** The order summary inputs were fingerprinted in before importance ranking, so ranking changes never mark a summary stale. */
+export function canonicalSummaryOrder(memories: readonly MemorySearchResult[]): MemorySearchResult[] {
+    return [...memories].sort((a, b) => a.type.localeCompare(b.type) || (b.validFrom ?? "").localeCompare(a.validFrom ?? "") || a.id.localeCompare(b.id));
 }
 export function renderMemorySections(memories: MemorySearchResult[]): {
     decisions: string;

@@ -20,7 +20,6 @@ it("reports source counts, adapter checks, and unresolved failures without adapt
   directory = makeTempDir();
   const root = join(directory, "project");
   vi.stubEnv("CODE_BUTLER_HOME", join(directory, "home"));
-  vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", "legacy");
   mkdirSync(root);
   ensureProjectConfig(root);
   registerWatchedProject(root);

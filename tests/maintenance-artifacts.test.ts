@@ -1,8 +1,10 @@
-// Tests inspectArtifactMaintenance(), runArtifactMaintenance() and runLogDirectoryMaintenance() in src/maintenance/artifacts.ts: log rotation, backup pruning and cloud handle reaping.
+// Tests inspectArtifactMaintenance(), runArtifactMaintenance() and runLogDirectoryMaintenance() in src/maintenance/artifacts.ts: log rotation, backup pruning, cloud handle reaping and removal of files stopped syncs left.
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
 
+import { stateDirectory } from "../src/cloud/state.js";
 import { inspectArtifactMaintenance, runArtifactMaintenance, runLogDirectoryMaintenance } from "../src/maintenance/artifacts.js";
 import type { ArtifactRetentionConfig } from "../src/types.js";
 import { cleanupTempDir, makeTempDir } from "./helpers/temp.js";
@@ -34,6 +36,21 @@ describe("artifact maintenance", () => {
     writeFileSync(path, contents);
     utimesSync(path, new Date(at), new Date(at));
   }
+
+  it("lists files stopped syncs left once they are a day old, and removes them only when applied", () => {
+    const { rootDir, dataDir } = createProject(), syncState = stateDirectory(rootDir);
+    mkdirSync(syncState, { recursive: true });
+    const leftovers = [join(syncState, `merge-ancestor-${randomUUID()}.sqlite`), join(dataDir, `memory.sqlite.${randomUUID()}.tmp`)];
+    const binding = join(syncState, "binding.json");
+    for (const path of [...leftovers, binding]) writeFileSync(path, "content");
+    const listed = (now: Date) => inspectArtifactMaintenance(rootDir, config, { now }).items.filter((item) => item.category === "syncLeftovers").map((item) => item.path);
+    const twoDaysLater = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
+    expect(listed(new Date())).toEqual([]);
+    expect(listed(twoDaysLater)).toEqual(leftovers);
+    expect(leftovers.every((path) => existsSync(path))).toBe(true);
+    expect(runArtifactMaintenance(rootDir, config, { apply: true, now: twoDaysLater }).warnings).toEqual([]);
+    expect([...leftovers, binding].map((path) => existsSync(path))).toEqual([false, false, true]);
+  });
 
   it("rotates an oversized watcher log and keeps only the configured rotated copies", () => {
     const { rootDir, dataDir } = createProject();
@@ -100,7 +117,8 @@ describe("artifact maintenance", () => {
     mkdirSync(join(dir, "watch.out.log"));
     writeFileSync(join(dir, "watch.out.log", "inner"), "q".repeat(2048));
 
-    const result = runLogDirectoryMaintenance(dir, ["watch.out.log"], { maxBytes: 0, maxFiles: 3 }, { apply: true });
+    // Windows reports a directory's size as 0, so a negative limit makes it oversized on every platform.
+    const result = runLogDirectoryMaintenance(dir, ["watch.out.log"], { maxBytes: -1, maxFiles: 3 }, { apply: true });
 
     expect(result.rotated).toBe(0);
     expect(result.warnings).toEqual([expect.stringContaining("Could not rotate")]);

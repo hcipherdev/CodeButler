@@ -1,7 +1,4 @@
 import { stdin, stdout } from "node:process";
-import { runRetrievalWorker, requestRetrievalRefresh, stopRetrievalWorkers } from "../retrieval/worker.js";
-import { retrievalEnabled } from "../retrieval/paths.js";
-import { closeRetrievalReaders, RetrievalUnavailableError } from "../retrieval/index.js";
 import { createInterface } from "node:readline";
 import { measureRetrieval, measured } from "../retrieval/metrics.js";
 
@@ -18,8 +15,9 @@ async function main(): Promise<void> {
   try {
     const input = await readBoundedInput();
     const request=JSON.parse(input) as {root?:string;action?:string};
-    const result = await handleDesktopRequest(request);
-    if(retrievalEnabled() && request.root && /^(memory\.review\.|memory\.ai\.(apply|revert)|memory\.working\.(keep|candidate)|memory\.promote-project|memory\.topic\.(save|membership)|project\.summary\.|project\.sources\.check$)/.test(request.action ?? "")) await requestRetrievalRefresh(request.root,true);
+    const result = await handleDesktopRequest(request, process.argv.includes("--update-progress") ? {
+      onUpdateDownloadProgress: progress => stdout.write(`${JSON.stringify({ progress })}\n`)
+    } : {});
     stdout.write(`${JSON.stringify(desktopSuccess(result))}\n`);
   } catch (error) {
     const diagnosticId = error instanceof DesktopServiceError || error instanceof SyntaxError || error instanceof CheckoutRepairRequiredError || error instanceof LinkReviewRequiredError
@@ -52,7 +50,6 @@ async function readBoundedInput(): Promise<string> {
 
 function safeMessage(error: unknown, diagnosticId?: string): string {
   if (error instanceof CheckoutRepairRequiredError || error instanceof LinkReviewRequiredError) return error.message;
-  if(error instanceof RetrievalUnavailableError) return error.message;
   if (error instanceof SyntaxError) return "Desktop request is not valid JSON.";
   if (error instanceof DesktopServiceError) return error.message;
   const message = error instanceof Error ? error.message : "Desktop operation failed.";
@@ -69,7 +66,7 @@ function safeMessage(error: unknown, diagnosticId?: string): string {
 
 function errorCode(error: unknown): DesktopFailure["error"]["code"] {
   if (error instanceof CheckoutRepairRequiredError || error instanceof LinkReviewRequiredError) return "invalid-request";
-  if(error instanceof RetrievalUnavailableError || error instanceof OperationDeferredError) return "busy";
+  if(error instanceof OperationDeferredError) return "busy";
   if (error instanceof DesktopServiceError) return error.code;
   const message = error instanceof Error ? error.message : "";
   return /gate|active|busy|locked/i.test(message) ? "busy" : "internal";
@@ -137,7 +134,7 @@ async function serveRequests():Promise<void> {
       if(Buffer.byteLength(response)>8*1024*1024) throw new DesktopServiceError("invalid-request","Desktop response is too large.");
       stdout.write(`${response}\n`);
     } catch(error) { stdout.write(`${JSON.stringify({id,version:1,ok:false,error:{code:errorCode(error),message:safeMessage(error)}})}\n`); }
-  } } finally { await stopRetrievalWorkers();closeRetrievalReaders(); }
+  } } finally { /* Nothing held open between requests. */ }
 }
 async function* boundedRequestLines():AsyncGenerator<string> {
   let pending=Buffer.alloc(0);
@@ -154,4 +151,5 @@ async function* boundedRequestLines():AsyncGenerator<string> {
   }
   if(pending.length) throw new SyntaxError("Incomplete desktop request");
 }
-void (process.argv.includes("--retrieval-worker") ? runRetrievalWorker() : process.argv.includes("--serve") ? serveRequests() : process.argv.includes("--review") ? streamReview() : main());
+// An app from before published retrieval was retired may still start its index worker through this entry; there is nothing to do.
+void (process.argv.includes("--retrieval-worker") ? Promise.resolve() : process.argv.includes("--serve") ? serveRequests() : process.argv.includes("--review") ? streamReview() : main());

@@ -1,3 +1,4 @@
+// Tests explainCodeChange() and investigateProjectHistory() in src/investigate/history.ts with a local store and no model provider.
 import { afterEach, describe, expect, it } from "vitest";
 
 import { addDecision } from "../src/decisions/store.js";
@@ -6,11 +7,11 @@ import { openMemoryStore } from "../src/storage/store.js";
 import { cleanupTempDir, makeTempDir } from "./helpers/temp.js";
 
 describe("project history investigation", () => {
-  let tempDirs: string[] = [];
+  const tempDirs: string[] = [];
 
   afterEach(() => {
-    for (const dir of tempDirs) cleanupTempDir(dir);
-    tempDirs = [];
+    // Take the list first, so one failed cleanup is not retried by every later test.
+    for (const dir of tempDirs.splice(0)) cleanupTempDir(dir);
   });
 
   it("connects a changed file to commits, conversations, and decisions", async () => {
@@ -74,6 +75,8 @@ describe("project history investigation", () => {
       unresolvedEvidenceCount: 0
     });
     expect(explanation.relatedCommits[0]?.hash).toBe("abc123");
+    // Windows cannot delete the temp project while its database is still open.
+    store.close();
   });
 
   it("investigates natural language questions with cited evidence", async () => {

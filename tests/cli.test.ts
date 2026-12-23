@@ -123,7 +123,10 @@ describe("CLI", () => {
       "  code-butler watch <add|remove> --global --project-root <path>",
       "  code-butler project-summary refresh [--force] [--fallback]",
       "  code-butler project-summary status",
-      "  code-butler hooks install",
+      "  code-butler hooks install [git]                       # Git post-commit memory sync",
+      "  code-butler hooks install <claude|codex|all> [--project] [--dev]  # session brief + enforced rule checks",
+      "  code-butler hooks uninstall <claude|codex|all> [--project]",
+      "  code-butler hooks status [--project] [--json]",
       "  code-butler mcp [--project-root <path>] [--init-here] [--no-auto-init]",
       "  code-butler serve"
     ]);
@@ -1899,7 +1902,7 @@ describe("CLI", () => {
       provider: "fallback"
     });
     expect(output.join("\n")).toContain("Refreshed project summary");
-    expect(output.join("\n")).toContain("backupPath=.code-butler/backups/project-summary/project-summary-2026-06-18T12-34-56-000Z.md");
+    expect(output.join("\n")).toContain(`backupPath=${join(".code-butler", "backups", "project-summary", "project-summary-2026-06-18T12-34-56-000Z.md")}`);
   });
 
   it("requires force for local fallback project summary refreshes", async () => {

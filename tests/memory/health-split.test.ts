@@ -1,16 +1,14 @@
-// Tests the candidate share of needs-review and quarantined counts in store.getProjectSummary() (src/storage/store.ts) and the published summary from publishRetrieval() (src/retrieval/index.ts).
+// Tests the candidate share of needs-review and quarantined counts in store.getProjectSummary() (src/storage/store.ts).
 import { afterEach, expect, it } from "vitest";
-import { closeRetrievalReaders, publishRetrieval, readPublishedSummary } from "../../src/retrieval/index.js";
 import { openMemoryStore, type MemoryStore } from "../../src/storage/store.js";
 import { cleanupTempDir, makeTempDir } from "../helpers/temp.js";
 
 const opened: Array<{ root: string; store: MemoryStore }> = [];
 afterEach(() => {
-  closeRetrievalReaders();
   for (const { root, store } of opened.splice(0)) { store.close(); cleanupTempDir(root); }
 });
 
-it("reports how many flagged memories are still candidates, on both read paths", () => {
+it("reports how many flagged memories are still candidates", () => {
   const root = makeTempDir();
   const store = openMemoryStore(root); store.init(); opened.push({ root, store });
   store.addSourceWithChunks({ source: { id: "conv", type: "conversation", title: "Notes", origin: "test", rawContent: "body" }, chunks: [{ text: "Notes." }] });
@@ -25,6 +23,4 @@ it("reports how many flagged memories are still candidates, on both read paths",
 
   const expected = { needsReview: 2, quarantined: 1, candidates: { needsReview: 1, quarantined: 1 } };
   expect(store.getProjectSummary().memoryHealth).toMatchObject(expected);
-  publishRetrieval(store, root, "fixture");
-  expect(readPublishedSummary(root).summary.memoryHealth).toMatchObject(expected);
 });

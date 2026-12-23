@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cachedRead } from "../retrieval/read-cache.js";
+import { cachedRead, hasReadCache } from "../retrieval/read-cache.js";
 import { prepareCached } from "../storage/statements.js";
 import { fileCommits, latestRelevantCommit } from "./related-change.js";
 
@@ -190,6 +190,20 @@ export function matchingMemoryVerification(
   return reviewSummary(row, true);
 }
 
+/** Candidates a durable memory was made from, newest first. One scan serves every memory while a read cache is open. */
+export function candidatesPromotedTo(store: MemoryStore, memoryId: string): string[] {
+  if (!hasReadCache()) {
+    return (prepareCached(store.db, "select id from memory_candidates where promoted_memory_id = ? order by updated_at desc")
+      .all(memoryId) as Array<{ id: string }>).map((row) => row.id);
+  }
+  return cachedRead(store, "candidates-by-promoted-memory", () => {
+    const byMemory = new Map<string, string[]>();
+    for (const row of prepareCached(store.db, "select id, promoted_memory_id as memory from memory_candidates where promoted_memory_id is not null order by updated_at desc")
+      .all() as Array<{ id: string; memory: string }>) byMemory.set(row.memory, [...(byMemory.get(row.memory) ?? []), row.id]);
+    return byMemory;
+  }).get(memoryId) ?? [];
+}
+
 /**
  * A durable memory made from a candidate starts without reviews of its own, so the
  * candidate's verification would otherwise be asked for again. It carries over when the
@@ -198,9 +212,7 @@ export function matchingMemoryVerification(
  * at, still gives the verified token: nothing it was checked against has changed since.
  */
 export function inheritedCandidateVerification(store: MemoryStore, memory: DurableMemory): MemoryReviewSummary | undefined {
-  const candidateIds = prepareCached(store.db, "select id from memory_candidates where promoted_memory_id = ? order by updated_at desc")
-    .all(memory.id) as Array<{ id: string }>;
-  for (const { id } of candidateIds) {
+  for (const id of candidatesPromotedTo(store, memory.id)) {
     const candidate = store.readMemoryCandidate(id);
     if (!candidate || !sameClaim(candidate, memory)) continue;
     const row = readLatestReview(store, id, "candidate");

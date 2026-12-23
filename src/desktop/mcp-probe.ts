@@ -43,7 +43,9 @@ export function probeMcpLauncher(launcher: { command: string; args: readonly str
       settled = true;
       clearTimeout(timer);
       child?.stdin.end();
-      const kill = setTimeout(() => child?.kill(), 2_000);
+      // A working server exits when its input closes. A failed one may never do that, and this process can end before the timer.
+      if (!result.ok) child?.kill();
+      const kill = setTimeout(() => child?.kill("SIGKILL"), 2_000);
       kill.unref();
       child?.once("exit", () => { clearTimeout(kill); rmSync(cwd, { recursive: true, force: true }); });
       if (!child || child.exitCode !== null || child.signalCode !== null) rmSync(cwd, { recursive: true, force: true });

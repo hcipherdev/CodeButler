@@ -92,10 +92,10 @@ describe.runIf(process.platform === "win32")("legacy checkout migration", () => 
     atomicJson(join(home,"watch","projects",`${sha256("missing")}.json`),{root:resolve(root,"missing"),registeredAt:"2020",name:root});
     migrateRegisteredCheckouts(); expect(existsSync(join(dir,"binding.json"))).toBe(true);
   });
-  it("leaves abandoned scratch captures in place while backing up every persistent state file", () => {
-    const old=legacy(),name=`capture-123-${randomUUID()}.sqlite-shm`;writeFileSync(join(old,name),"Transient SQLite scratch bytes");
+  it("leaves abandoned scratch databases in place while backing up every persistent state file", () => {
+    const old=legacy(),names=[`capture-123-${randomUUID()}.sqlite-shm`,`merge-remote-${randomUUID()}.sqlite`,`restore-${randomUUID()}.sqlite-journal`];for(const name of names)writeFileSync(join(old,name),"Transient SQLite scratch bytes");
     migrateCheckout(root);const record=readJson<CheckoutRepairRecord>(checkoutRepairPath(root))!;
-    expect(binding(root)).toEqual(state);expect(existsSync(join(old,name))).toBe(true);expect(existsSync(join(record.backup,record.selected,name))).toBe(false);
+    expect(binding(root)).toEqual(state);for(const name of names){expect(existsSync(join(old,name))).toBe(true);expect(existsSync(join(record.backup,record.selected,name))).toBe(false);}
   });
   it("consolidates one memory binding with complementary secrets settings without importing unbound legacy memory", () => {
     const memory=stateDirectory(root),old=legacyDirectory();atomicJson(join(memory,"binding.json"),state);

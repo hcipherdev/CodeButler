@@ -1,4 +1,5 @@
 import { hasCredentials } from "../ai/credentials.js";
+import { removeRetiredRetrieval } from "../retrieval/privacy.js";
 import { AiPausedError, backgroundPauseReason, isAiPauseReason } from "../ai/usage.js";
 import { createMemoryOrigin, type OriginFactory } from "../memory/origin.js";
 import { createHash } from "node:crypto";
@@ -572,10 +573,7 @@ export async function syncWatchedProjectMemory(
   } finally { activeStore?.close(); embeddingMs += performance.now() - embeddingStarted; }
   result.completedAt = new Date().toISOString();
   result.idle = watcherPassIdle(result, sourceScans);
-  if (process.env.CODE_BUTLER_RETRIEVAL_ENGINE === "published") {
-    const { scheduleRetrieval } = await import("../retrieval/worker.js");
-    scheduleRetrieval(root);
-  }
+  removeRetiredRetrieval(root);
   try {
     const path = join(root, ".code-butler", "watcher-timing.json");
     const maintenanceSkipped = result.maintenanceSkipped === true;
@@ -762,9 +760,6 @@ async function finishSync(
     result.embeddings = embeddingFailureStatus(store, config, error);
   }
   result.completedAt = new Date().toISOString();
-  if(process.env.CODE_BUTLER_RETRIEVAL_ENGINE==="published" && !process.argv.includes("--retrieval-worker")) {
-    const {scheduleRetrieval}=await import("../retrieval/worker.js");scheduleRetrieval(store.paths.rootDir);
-  }
   return result;
 }
 

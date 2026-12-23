@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync, openSync, closeSync, fsyncSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, openSync, closeSync, fsyncSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { canonicalCheckoutRoot, checkoutDirectory, checkoutCandidates, checkoutNeedsRepair, assertCheckoutReady } from "./checkout-path.js";
@@ -12,14 +12,47 @@ export function syncDirectory(path: string): void {
   catch (error) { if (process.platform !== "win32") throw error; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
+/** Waits between attempts to replace a file, about a second in total. */
+const REPLACE_RETRY_MS = [10, 20, 50, 100, 200, 300, 400];
+/** Windows refuses to replace a file while another program, such as a virus scanner, has it open. That usually lasts milliseconds. */
+export function replaceFile(temporary: string, path: string, { platform = process.platform, rename = renameSync }: {
+  platform?: NodeJS.Platform; rename?: (from: string, to: string) => void;
+} = {}): void {
+  for (const wait of REPLACE_RETRY_MS) {
+    try { return rename(temporary, path); }
+    catch (error) {
+      if (platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+    }
+  }
+  rename(temporary, path);
+}
+function removeTemporary(path: string): void {
+  try { rmSync(path, { force: true }); } catch { /* Sync cleanup removes it later; the caller needs the original error. */ }
+}
 /** `syncParent: false` lets a caller writing many files into one directory fsync it once afterwards. */
 export function atomicWrite(path: string, value: string | Uint8Array, syncParent = true): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${randomUUID()}.tmp`;
   const fd = openSync(temporary, "wx", 0o600);
-  try { writeFileSync(fd, value); fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(temporary, path);
+  try {
+    try { writeFileSync(fd, value); fsyncSync(fd); } finally { closeSync(fd); }
+    replaceFile(temporary, path);
+  } catch (error) { removeTemporary(temporary); throw error; }
   if (syncParent) syncDirectory(dirname(path));
+}
+/** Copies a file so that `target` is either untouched or complete, without holding its contents in memory. */
+export function atomicCopy(source: string, target: string): void {
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  try {
+    copyFileSync(source, temporary, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+    chmodSync(temporary, 0o600);
+    const fd = openSync(temporary, "r+");
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    replaceFile(temporary, target);
+  } catch (error) { removeTemporary(temporary); throw error; }
+  syncDirectory(dirname(target));
 }
 export function atomicJson(path: string, value: unknown): void { atomicWrite(path, JSON.stringify(value)); }
 export function readJson<T>(path: string): T | undefined {

@@ -3,8 +3,9 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
 import type { ProjectMemoryToolHandlers } from "../tools.js";
-import { asCompactJsonContent, asJsonContent, compactOptionalInput, searchMaxCharsSchema } from "./shared.js";
-import { shapeSearchProjectMemory } from "../search-response.js";
+import { asCompactJsonContent, asJsonContent, compactOptionalInput, contextMaxCharsSchema, searchMaxCharsSchema } from "./shared.js";
+import { shapeProjectBrief, shapeSearchProjectMemory } from "../search-response.js";
+import { responseDetailSchema } from "../memory-projection.js";
 import { ruleQuerySchema, RULES_INSTRUCTIONS } from "../../rules/match.js";
 import { agentRecordInputSchema, RECORD_RULE_ATTESTATION_DESCRIPTION } from "../../rules/attestations.js";
 import { projectRuleChangeSchema, projectRuleIdSchema, projectRuleInputSchema, projectRuleInspectionSchema, ruleRevisionSchema } from "../../rules/project-rules.js";
@@ -47,17 +48,18 @@ export function registerSourceToolGroup(
   }, async ({ projectRoot }) => asJsonContent(await handlers.current_project(projectRoot ? { projectRoot } : {})));
 
   server.registerTool("search_project_memory", {
-    description: "Search local project memory. Promoted memories are returned ahead of raw source matches." + SCOPE_GUIDANCE,
+    description: "Search local project memory. Promoted memories are returned ahead of raw source matches. Memory hits are compact by default; pass detail \"full\" for citations, trust detail and presentation." + SCOPE_GUIDANCE,
     inputSchema: {
       targetEnvironment: targetEnvironmentSchema.optional(),
       query: z.string().min(1),
       sourceTypes: z.array(z.enum(["conversation", "commit", "decision"])).optional(),
       limit: z.number().int().positive().max(100).optional(),
-      maxChars: searchMaxCharsSchema
+      maxChars: searchMaxCharsSchema,
+      detail: responseDetailSchema
     }
-  }, async ({ maxChars, ...input }) => asCompactJsonContent(shapeSearchProjectMemory(await handlers.search_project_memory(
+  }, async ({ maxChars, detail, ...input }) => asCompactJsonContent(shapeSearchProjectMemory(await handlers.search_project_memory(
     compactOptionalInput<Parameters<ProjectMemoryToolHandlers["search_project_memory"]>[0]>(input)
-  ), { query: input.query, maxChars })));
+  ), { query: input.query, maxChars, detail })));
 
   server.registerTool("read_memory_source", {
     description: "Read the raw stored source for a memory source id. Pass chunkId from a search hit to read just that chunk in full.",
@@ -117,9 +119,11 @@ export function registerSourceToolGroup(
   }, async () => asJsonContent(await handlers.run_doctor()));
 
   server.registerTool("summarize_project_brief", {
-    description: "Read the project summary, freshness, runtime state, and bounded catalogs and always-applicable guidance for approved project and global rules. Use get_applicable_rules for planned actions and paths, and fetch all remaining required pages.",
-    inputSchema: {}
-  }, async () => ({ content: [{ type: "text" as const, text: JSON.stringify(await handlers.summarize_project_brief()) }] }));
+    description: "Read the project summary, freshness, runtime state, and bounded catalogs and always-applicable guidance for approved project and global rules. The summary is condensed: it keeps the narrative and the most important decisions and constraints (human-verified and best-evidenced first), and summaryOmitted counts the rest, which are in the file at summaryPath and searchable with find_memories. Use get_applicable_rules for planned actions and paths, and fetch all remaining required pages.",
+    inputSchema: {
+      maxChars: contextMaxCharsSchema
+    }
+  }, async ({ maxChars }) => asCompactJsonContent(shapeProjectBrief(await handlers.summarize_project_brief(), maxChars)));
 
   server.registerTool("refresh_project_summary", {
     description: "Refresh the local project narrative summary without rewriting AGENTS.md or CLAUDE.md.",

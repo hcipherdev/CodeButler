@@ -515,7 +515,7 @@ function addArtifactMaintenanceCheck(
     addAction({
       priority: "low",
       command: "code-butler maintenance prune --dry-run",
-      reason: "Preview bounded cleanup for logs, backups, and stale cloud handles."
+      reason: "Preview bounded cleanup for logs, backups, stale cloud handles, and files left by stopped syncs."
     });
   }
 }

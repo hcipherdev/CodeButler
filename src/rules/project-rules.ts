@@ -4,10 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
-import { projectOperation } from "../cloud/client.js";
 import { binding } from "../cloud/state.js";
-import { requestLocalChangeSync } from "../cloud/sync-owner.js";
-import { openConfiguredMemoryStore } from "../storage/open-configured-store.js";
 import { afterCommit, withTransaction } from "../storage/transactions.js";
 import { ruleSchema, validateRule, type Rule } from "./format.js";
 import { assertOrdinaryProject } from "./identity.js";
@@ -176,6 +173,9 @@ export function readProjectRules(root: string, includeProposals = true): Project
 
 async function changeProjectRules<T>(root: string, change: (db: DatabaseSync) => T): Promise<T> {
   assertOrdinaryProject(root);
+  const [{ projectOperation }, { requestLocalChangeSync }, { openConfiguredMemoryStore }] = await Promise.all([
+    import("../cloud/client.js"), import("../cloud/sync-owner.js"), import("../storage/open-configured-store.js")
+  ]);
   return projectOperation(root, () => {
     const store = openConfiguredMemoryStore(root);
     try {

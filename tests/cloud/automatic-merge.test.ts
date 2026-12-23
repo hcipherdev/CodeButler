@@ -1,4 +1,4 @@
-// Tests automaticMergeHold() and the temporary-memory path masking in src/cloud/merge.ts, applyCoreMerge() hold/keepBackup options in src/cloud/client.ts, and retainMergeBackup() in src/privacy/backup.ts.
+// Tests automaticMergeHold() and the temporary-memory path masking in src/cloud/merge.ts, applyCoreMerge() hold/keepBackup/onStep options in src/cloud/client.ts, and retainMergeBackup() in src/privacy/backup.ts.
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -88,6 +88,14 @@ describe("automatic merge hold", () => {
   }, 60000);
 });
 
+it("reports each long step of a merge, so the watcher can tell a slow sync from a stuck one", async () => {
+  const { local, ancestor, remote } = await cloudDeleted(3, 1);
+  const onStep = vi.fn();
+  applyCoreMerge(local, remote, ancestor, { onStep });
+  expect(onStep.mock.calls.length).toBeGreaterThanOrEqual(5);
+  expect(memoryCount(local)).toBe(2);
+}, 60000);
+
 it("treats temporary memories that differ only in checkout path as unchanged, and keeps this checkout's path", async () => {
   vi.stubEnv("CODE_BUTLER_HOME", temp());
   const local = temp(), cloud = temp();
@@ -109,6 +117,10 @@ it("keeps the configured number of merge backups without pruning unrelated recov
     writeFileSync(backup, ""); utimesSync(backup, now + i, now + i);
     return retainMergeBackup(database, backup, 2)!;
   });
+  const unfinished = join(dir, `memory.sqlite.recovery-merging-2026-10-14T05-00-00-000Z-${randomUUID()}.sqlite`);
+  writeFileSync(unfinished, ""); utimesSync(unfinished, now + 5, now + 5);
+  kept.push(retainMergeBackup(database, unfinished, 2)!);
+  expect(kept.at(-1)).toBe(unfinished.replace("recovery-merging-", "recovery-merge-"));
   const names = readdirSync(dir);
   expect(names).toContain("memory.sqlite.recovery-unrelated.sqlite");
   expect(names.filter(name => name.startsWith("memory.sqlite.recovery-merge-")).sort()).toEqual(kept.slice(-2).map(path => path.split(/[\\/]/).at(-1)).sort());

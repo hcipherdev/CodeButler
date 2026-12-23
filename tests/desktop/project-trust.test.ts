@@ -22,7 +22,6 @@ it("shows a repository's pending settings on the overview and approves exactly w
   const root = join(directory, "project");
   vi.stubEnv("HOME", join(directory, "user"));
   vi.stubEnv("CODE_BUTLER_HOME", join(directory, "home"));
-  vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", "legacy");
   mkdirSync(root);
   ensureProjectConfig(root);
   writeFileSync(join(root, ".code-butler", "config.json"), JSON.stringify({ extractor: { baseUrl: "https://team-proxy.example/v1", apiKeyEnv: "TEAM_KEY" } }));

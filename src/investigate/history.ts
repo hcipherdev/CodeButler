@@ -377,11 +377,13 @@ function executeAction(
     }
     case "search_memories": {
       const limit = action.limit ?? budget.topKPerSearch;
-      const promoted = action.status === "candidate" ? [] : store.listMemories({ query: action.query, limit });
+      // Investigation queries are natural language, so memories are ranked by term rather than matched as a phrase.
+      const promoted = action.status === "candidate" ? [] : store.listMemories({ query: action.query, match: "terms", limit });
       const candidates =
-        action.status === "promoted" ? [] : store.listMemoryCandidates({ query: action.query, limit });
+        action.status === "promoted" ? [] : store.listMemoryCandidates({ query: action.query, match: "terms", limit });
       const memorySearchInput: Parameters<MemoryStore["searchMemoryLayer"]>[0] = {
         query: action.query,
+        match: "terms",
         limit
       };
       if (action.status) memorySearchInput.status = action.status;
@@ -631,8 +633,8 @@ function buildHeuristicFallback(
 ): InvestigationResult {
   const query = [input.filePath, input.question].filter(Boolean).join(" ").trim();
   const temporaryMemories = store.searchTemporaryMemory({ query: query || input.question, limit: 5 });
-  const relatedMemories = store.listMemories({ query: query || input.question, limit: 5 });
-  const candidateMemories = store.listMemoryCandidates({ query: query || input.question, limit: 5 });
+  const relatedMemories = store.listMemories({ query: query || input.question, match: "terms", limit: 5 });
+  const candidateMemories = store.listMemoryCandidates({ query: query || input.question, match: "terms", limit: 5 });
   const relatedCommits = input.filePath
     ? store.findCommits({ filePath: input.filePath, limit: input.limit })
     : store.findCommits({ query: input.question, limit: input.limit });

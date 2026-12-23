@@ -18,7 +18,7 @@ import { cleanupTempDir, makeTempDir } from "../helpers/temp.js";
 
 it("finishes the desktop memory workflow without touching live project data", async () => {
   const directory=makeTempDir(),root=join(directory,"project"),home=join(directory,"home");
-  vi.stubEnv("CODE_BUTLER_HOME",home);vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE","legacy");vi.stubEnv("BUTLER_TEST_AI_KEY","test-only-key");mkdirSync(root);
+  vi.stubEnv("CODE_BUTLER_HOME",home);vi.stubEnv("BUTLER_TEST_AI_KEY","test-only-key");mkdirSync(root);
   const call=<T=unknown>(action:string,input:Record<string,unknown>={},version=1)=>handleDesktopRequest({version,action,root,...input}) as Promise<T>;
     const withSharedWriteLock = async (check: () => Promise<void>) => {
       let entered!: () => void, release!: () => void;

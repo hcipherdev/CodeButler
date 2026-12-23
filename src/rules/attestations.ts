@@ -2,10 +2,8 @@ import { existsSync, lstatSync, readdirSync, readFileSync, unlinkSync } from "no
 import { basename, join } from "node:path";
 import { z } from "zod";
 import { canonicalCheckoutRoot } from "../cloud/checkout-path.js";
-import { projectOperation } from "../cloud/client.js";
 import { readProjectIdentity } from "../cloud/project-identity.js";
 import { atomicWrite } from "../cloud/state.js";
-import { requestAutomaticSync } from "../cloud/sync-owner.js";
 import { ruleIdSchema, ttlMs, ttlSchema, verificationSubjects } from "./format.js";
 import { globalRulesRoot } from "./identity.js";
 import { contentHash, decodeRulesFiles, filesRevision } from "./merge.js";
@@ -83,6 +81,7 @@ function resolveSubject(subject: RecordAttestationInput["subject"], projectRoot:
   return subjectSchema.parse({ ...derived, ...(subject.label ? { label: subject.label } : {}) });
 }
 async function updateLedger(root: string, ruleId: string, now: Date, change: (entries: AttestationEntry[]) => AttestationEntry): Promise<AttestationEntry> {
+  const [{ projectOperation }, { requestAutomaticSync }] = await Promise.all([import("../cloud/client.js"), import("../cloud/sync-owner.js")]);
   return projectOperation(root, () => {
     const path = `attestations/${ruleId}.json`, file = join(root, ".code-butler", path); assertSafe(file);
     const entries = existsSync(file) ? decodeAttestationFile(path, readFileSync(file))[1] : [];

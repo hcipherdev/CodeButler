@@ -6,6 +6,7 @@ import { globalConfigDir } from "../config.js";
 import { atomicJson, atomicWrite, readJson, sha256, canonicalRoot } from "./state.js";
 import { checkoutCandidates, checkoutDirectory, checkoutRepairPath, type CheckoutRepairRecord, type CheckoutCandidate } from "./checkout-path.js";
 import { withProjectGateSync } from "./gate.js";
+import { isSyncScratch } from "./sync-leftovers.js";
 
 export interface CheckoutRepairReview {
   root: string; fingerprint: string; recommended?: string;
@@ -32,8 +33,8 @@ function files(directory: string, prefix = ""): string[] {
   if (!existsSync(directory)) return [];
   if (!prefix && (lstatSync(directory).isSymbolicLink() || !lstatSync(directory).isDirectory())) throw new Error("Checkout repair requires a regular saved-state directory.");
   return readdirSync(join(directory, prefix)).sort().flatMap(name => {
-    // Scratch captures have no journal references. Leave them in their original directory.
-    if (!prefix && (name === ".code-butler" || /^capture-(?:\d+-)?[a-f0-9-]{36}\.sqlite(?:-wal|-shm)?$/i.test(name))) return [];
+    // Scratch databases have no journal references. Leave them in their original directory.
+    if (!prefix && (name === ".code-butler" || isSyncScratch(name))) return [];
     const path = join(prefix, name), stat = lstatSync(join(directory, path));
     if (stat.isSymbolicLink()) throw new Error("Checkout repair refuses symbolic links in saved state.");
     return stat.isDirectory() ? files(directory, path) : [path];

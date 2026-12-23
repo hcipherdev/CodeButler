@@ -9,7 +9,6 @@ import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleDesktopRequest } from "../../src/desktop/service.js";
 import { createProjectMemoryServer } from "../../src/server.js";
-import { createPublishedMemoryServer } from "../../src/retrieval/mcp.js";
 import { cleanupTempDir, makeTempDir } from "../helpers/temp.js";
 
 const repository = process.cwd();
@@ -24,9 +23,9 @@ describe("MCP automatic initialization preference", () => {
     vi.unstubAllEnvs(); cleanupTempDir(directory);
   });
 
-  it.each(["legacy", "published"].flatMap(engine => ["launch", "roots", "agent"].map(source => ({ engine, source }))))(
-    "keeps a new project untouched through $source with the $engine engine until enabled",
-    async ({ engine, source }) => {
+  it.each(["launch", "roots", "agent"].map(source => ({ source })))(
+    "keeps a new project untouched through $source until enabled",
+    async ({ source }) => {
       directory = makeTempDir();
       const root = join(directory, "project"); mkdirSync(root);
       execFileSync("git", ["init", "-q"], { cwd: root });
@@ -36,7 +35,6 @@ describe("MCP automatic initialization preference", () => {
       // No preference in an old config must also default off.
       writeFileSync(join(home, "config.json"), JSON.stringify({ sources: { codex: { enabled: false }, claude: { enabled: false } }, extractor: { enabled: false }, investigator: { enabled: false } }));
       vi.stubEnv("CODE_BUTLER_HOME", home);
-      vi.stubEnv("CODE_BUTLER_RETRIEVAL_ENGINE", engine);
       const launch = join(directory, "launch"); mkdirSync(launch);
       const client = new Client({ name: "preference-test", version: "1" }, source === "roots" ? { capabilities: { roots: { listChanged: true } } } : {});
       if (source === "roots") client.setRequestHandler(ListRootsRequestSchema, () => ({ roots: [{ uri: pathToFileURL(root).href }] }));
@@ -44,7 +42,7 @@ describe("MCP automatic initialization preference", () => {
         command: process.execPath,
         args: ["--import", loader, join(repository, "src/cli.ts"), "mcp"],
         cwd: source === "launch" ? root : launch,
-        env: { ...process.env as Record<string, string>, CODE_BUTLER_PROJECT_ROOT: "", CODE_BUTLER_RETRIEVAL_ENGINE: engine },
+        env: { ...process.env as Record<string, string>, CODE_BUTLER_PROJECT_ROOT: "" },
         stderr: "pipe"
       });
       clients.push(client); await client.connect(transport);
@@ -78,7 +76,6 @@ describe("MCP automatic initialization preference", () => {
     directory = makeTempDir(); vi.stubEnv("CODE_BUTLER_HOME", join(directory, "home"));
     const root = join(directory, "project"); mkdirSync(root);
     await expect(createProjectMemoryServer(root)).rejects.toThrow("automatic project initialization is disabled");
-    await expect(createPublishedMemoryServer(root, {})).rejects.toThrow("automatic project initialization is disabled");
     expect(readdirSync(root)).toEqual([]);
   });
 });

@@ -23,7 +23,6 @@ import { openConfiguredMemoryStore } from "../../src/storage/open-configured-sto
 import { openMemoryStore, type MemoryStore } from "../../src/storage/store.js";
 import { runCli } from "../../src/cli.js";
 import { recordMemoryAttention, usageDay } from "../../src/memory/usage.js";
-import { closeRetrievalReaders, publishRetrieval, readPublishedSummary } from "../../src/retrieval/index.js";
 import { withTransaction } from "../../src/storage/transactions.js";
 import type { MemoryCandidate, ProjectConfig } from "../../src/types.js";
 import { cleanupTempDir, makeTempDir } from "../helpers/temp.js";
@@ -470,16 +469,6 @@ describe("unconfirmed candidate expiry", () => {
     expect(restoreCandidateExpiry(local)).toMatchObject({ restored: 1 });
     expect(terminal(local, waiting.id)).toBeUndefined();
     expect(latestCandidateExpiry(local)).toMatchObject({ restorable: 0 });
-  });
-
-  it("publishes the last pass with the search index, so the overview needs no store", () => {
-    const s = project();
-    candidate(s, "waiting");
-    activeOn(s, range(1, 30));
-    const pass = expireUnconfirmedCandidates(s, config(), daysLater(31));
-    publishRetrieval(s, s.paths.rootDir, "fixture");
-    try { expect(readPublishedSummary(s.paths.rootDir).lastExpiry).toEqual({ at: pass.at, count: 1, restorable: 1 }); }
-    finally { closeRetrievalReaders(); }
   });
 
   it("leaves reviewed, quarantined and non-core candidates, and does nothing when switched off", () => {

@@ -2,10 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve, isAbsolute } from "node:path";
 import { z } from "zod";
-import { openConfiguredMemoryStore } from "../storage/open-configured-store.js";
-import { projectOperation } from "../cloud/client.js";
 import { atomicJson, atomicWrite, readJson, stateDirectory } from "../cloud/state.js";
-import { requestAutomaticSync } from "../cloud/sync-owner.js";
 import { globalRulesRoot, rulesDir } from "./identity.js";
 import { isRulesMetadataName, parseRuleFile, ruleIdSchema, serializeRule, type Rule, type RuleInput } from "./format.js";
 import { contentHash, filesRevision, decodeRulesFiles, encodeRulesFiles, conflictsIn, stateHash, type RuleFiles } from "./merge.js";
@@ -21,11 +18,6 @@ export function assertSafe(path: string): void {
 }
 export function prepareGlobalRulesDirectory(root = globalRulesRoot()): void {
   assertSafe(rulesDir(root)); mkdirSync(root, { recursive: true });
-}
-export function ensureGlobalRulesRoot(root = globalRulesRoot()): void {
-  prepareGlobalRulesDirectory(root); mkdirSync(rulesDir(root), { recursive: true });
-  for (const file of ["memory.sqlite", "memory.sqlite-wal", "memory.sqlite-shm", "config.json", "config.local.json"]) assertSafe(join(root, ".code-butler", file));
-  const store = openConfiguredMemoryStore(root); try { store.init(); } finally { store.close(); }
 }
 /** Exact bytes are shared by validation, hashing, merging and export. Reads never initialize storage. */
 export function captureRulesFiles(root = globalRulesRoot()): RuleFiles {
@@ -101,6 +93,10 @@ export function replaceRulesFiles(root: string, expectedRevision: string, files:
 }
 async function mutate<T>(work: (root: string, files: RuleFiles) => T, root = globalRulesRoot()): Promise<T> {
   assertSafe(rulesDir(root)); mkdirSync(root, { recursive: true });
+  // Loaded only to write: agent hooks read rules around every tool call and must start fast.
+  const [{ projectOperation }, { requestAutomaticSync }, { ensureGlobalRulesRoot }] = await Promise.all([
+    import("../cloud/client.js"), import("../cloud/sync-owner.js"), import("./global-root.js")
+  ]);
   return projectOperation(root, () => { ensureGlobalRulesRoot(root); recoverRulesApply(root); const result = work(root, captureRulesFiles(root)); requestAutomaticSync(root); return result; }, { name: "Manual global rules edit" });
 }
 export async function createRule(input: Omit<RuleInput, "id" | "schemaVersion">, root = globalRulesRoot(), expectedRevision?: string): Promise<ListedRule> {

@@ -1,7 +1,5 @@
 # Retrieval
 
-The opt-in published retrieval engine separates interactive reads from ingestion and quality evaluation. See [how it works and measured results](./retrieval-qualification.md) before enabling it with `CODE_BUTLER_RETRIEVAL_ENGINE=published`.
-
 Full-text search is the default and always works offline:
 
 ```json
@@ -9,6 +7,8 @@ Full-text search is the default and always works offline:
   "retrieval": { "mode": "fts", "rrfK": 60 }
 }
 ```
+
+Earlier versions offered an opt-in published retrieval engine, switched on with `CODE_BUTLER_RETRIEVAL_ENGINE=published`. It has been retired: the variable is now ignored, and the watcher deletes any index that engine left in the device-local state directory.
 
 Hybrid mode combines FTS and cosine-ranked vectors through reciprocal-rank fusion. Embeddings are created only for source chunks and current durable memories. Candidates, temporary memories, superseded memories, and retracted memories are excluded.
 

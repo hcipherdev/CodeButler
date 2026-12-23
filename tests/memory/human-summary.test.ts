@@ -11,10 +11,9 @@ import { readAgentContext } from "../../src/project-summary/agent-guidance.js";
 import { assembleHumanSummary, selectSummaryMemories } from "../../src/project-summary/memory-sections.js";
 import { collectProjectSummaryInput, refreshProjectSummary, getProjectSummaryStatus } from "../../src/project-summary/service.js";
 import { ensureProjectConfig, loadProjectConfig } from "../../src/config.js";
-import { publishRetrieval, readPublishedSummary, closeRetrievalReaders } from "../../src/retrieval/index.js";
 import { makeTempDir, cleanupTempDir } from "../helpers/temp.js";
 const stores: ReturnType<typeof openMemoryStore>[] = [], roots: string[] = [];
-afterEach(() => { closeRetrievalReaders(); for (const s of stores.splice(0))
+afterEach(() => { for (const s of stores.splice(0))
     s.close(); for (const r of roots.splice(0))
     cleanupTempDir(r); });
 function fixture() { const root = makeTempDir(); roots.push(root); ensureProjectConfig(root); const store = openMemoryStore(root); store.init(); stores.push(store); return { root, store, config: loadProjectConfig(root) }; }
@@ -42,25 +41,23 @@ describe("human summary", () => {
         expect(summary).not.toContain("retired sync");
         expect(summary).toContain("An unresolved risk.");
     });
-    it("matches published summary freshness and changes its fingerprint when structured rationale changes", async () => {
+    it("reports summary freshness to agents and changes its fingerprint when structured rationale changes", async () => {
         const { root, store, config } = fixture();
         const saved = rememberProjectMemory(store, { type: "decision", text: "Use local project storage.", scope: { kind: "project" }, statement: { fields: { rationale: "Support offline work." } } });
         await refreshProjectSummary(store, config, { generator: { generate: async () => "## What this is\nA local memory project." } });
         const before = collectProjectSummaryInput(store, config).fingerprint;
     expect(readAgentContext(root, store).runtime?.summaryStatus?.stale).toBe(false);
     expect(readAgentContext(root, store).runtime?.tiers).toMatchObject({ durable: 1 });
-        publishRetrieval(store, root, "fixture");
-        expect(readPublishedSummary(root).status?.currentFingerprint).toBe(before);
-        expect(readPublishedSummary(root).status?.stale).toBe(false);
-        expect(readAgentContext(root).runtime?.tiers).toMatchObject({ durable: 1, candidates: 0 });
+        expect(readAgentContext(root, store).runtime?.summaryStatus?.currentFingerprint).toBe(before);
+        expect(readAgentContext(root, store).runtime?.summaryStatus?.stale).toBe(false);
+        expect(readAgentContext(root, store).runtime?.tiers).toMatchObject({ durable: 1, candidates: 0 });
         expect(readAgentContext(root).agentGuidance).toContain("get_applicable_rules");
         store.db.prepare("update memories set statement_json=? where id=?").run(JSON.stringify(createStatement(saved.memory!.summary, "decision", "submitted", { rationale: "Support offline collaboration." })), saved.memory!.id);
         expect(collectProjectSummaryInput(store, config).fingerprint).not.toBe(before);
-        publishRetrieval(store, root, "fixture");
-        expect(readPublishedSummary(root).status?.currentFingerprint).toBe(collectProjectSummaryInput(store, config).fingerprint);
-        expect(readPublishedSummary(root).status?.stale).toBe(true);
+        expect(readAgentContext(root, store).runtime?.summaryStatus?.currentFingerprint).toBe(collectProjectSummaryInput(store, config).fingerprint);
+        expect(readAgentContext(root, store).runtime?.summaryStatus?.stale).toBe(true);
     });
-    it("keeps file context from local current memories while matching published fingerprints", async () => {
+    it("keeps file context from local current memories while matching the agent-reported fingerprint", async () => {
         const { root, store, config } = fixture();
         mkdirSync(join(root, "src"));
         writeFileSync(join(root, "src", "storage.ts"), "export const storage = true;\n");
@@ -74,9 +71,8 @@ describe("human summary", () => {
         const input = collectProjectSummaryInput(store, config);
         expect(input.codeContext.memories).toHaveLength(0);
         expect(input.codeContext.codeFiles.map(file => file.path)).toEqual(["src/storage.ts"]);
-        publishRetrieval(store, root, "fixture");
-        expect(readPublishedSummary(root).status?.currentFingerprint).toBe(input.fingerprint);
-        expect(readPublishedSummary(root).status?.stale).toBe(false);
+        expect(readAgentContext(root, store).runtime?.summaryStatus?.currentFingerprint).toBe(input.fingerprint);
+        expect(readAgentContext(root, store).runtime?.summaryStatus?.stale).toBe(false);
     });
     it("refreshes old format metadata even with no eligible memories while retaining manual-edit protection", async () => {
         const { root, store, config } = fixture();

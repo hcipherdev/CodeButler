@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { LEGACY_GLOBAL_RULES_INSTRUCTIONS } from "../src/rules/match.js";
+import { GLOBAL_RULES_INSTRUCTIONS, LEGACY_GLOBAL_RULES_INSTRUCTIONS } from "../src/rules/match.js";
 import { makeTempDir, cleanupTempDir } from "./helpers/temp.js";
 import { handleDesktopRequest } from "../src/desktop/service.js";
 import { rulesDesktopList } from "../src/rules/desktop.js";
@@ -51,9 +51,19 @@ describe("managed bootstrap upgrade", () => {
     expect(result.backupFiles).toHaveLength(1); expect(readFileSync(result.backupFiles[0]!, "utf8")).toBe(original);
     const updated = readFileSync(join(root, "AGENTS.md"), "utf8");
     expect(updated).toContain("User introduction."); expect(updated).toContain("User instructions.");
-    expect(updated).toContain("v=3"); expect(updated).toContain("Optional desktop AI assistance");
+    expect(updated).toContain("v=4"); expect(updated).toContain("Global rules require user approval");
     writeFileSync(join(root, "AGENTS.md"), original.replace("Global rules are manually authored", "Custom authoring policy"));
     expect(upgradeAgentBootstraps(root).customized).toEqual(["AGENTS.md"]);
+  });
+  it("upgrades a verified version 3 block without a recorded baseline", () => {
+    const root = temp();
+    const v3Content = legacyAgentBootstrapText("CLAUDE.md") + "\n## Global Rules\n- " + GLOBAL_RULES_INSTRUCTIONS + "\n";
+    const v3Hash = createHash("sha256").update(v3Content).digest("hex");
+    writeFileSync(join(root, "CLAUDE.md"), `<!-- code-butler:begin v=3 sha256=${v3Hash} -->\n${v3Content}<!-- code-butler:end -->\n`);
+    const result = upgradeAgentBootstraps(root);
+    expect(result.customized).toEqual([]);
+    expect(readFileSync(join(root, "CLAUDE.md"), "utf8")).toBe(agentBootstrapText("CLAUDE.md"));
+    expect(agentBootstrapText("CLAUDE.md")).toContain("## Required, every session");
   });
   it("backs up exact historical templates and preserves customized content", () => {
     const root = temp(); mkdirSync(join(root, ".code-butler"));

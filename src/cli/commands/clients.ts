@@ -22,9 +22,13 @@ export async function runClientsCommand(args: string[], stdout: (line: string) =
   }
   if (subcommand === "connect" && rest.includes("--auto")) {
     if (rest.some(arg => arg !== "--auto" && arg !== "--json")) throw new Error(USAGE);
-    const outcomes = autoConnectAiClients();
+    const { ensureDefaultAgentHooks } = await import("../../agent-hooks/install.js");
+    const outcomes = await ensureDefaultAgentHooks(autoConnectAiClients());
     if (json) stdout(JSON.stringify(outcomes, null, 2));
-    else for (const item of outcomes) stdout(`${item.label}: ${item.outcome} — ${item.detail}`);
+    else for (const item of outcomes) {
+      stdout(`${item.label}: ${item.outcome} — ${item.detail}`);
+      if (item.hooks && item.hooks.outcome !== "skipped") stdout(`  Rule checks: ${item.hooks.outcome} — ${item.hooks.detail}`);
+    }
     return outcomes.some(item => item.outcome === "failed") ? 1 : 0;
   }
   if (subcommand === "connect" && rest.length === 1 && (rest[0] === "claude" || rest[0] === "codex")) {

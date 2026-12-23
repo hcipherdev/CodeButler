@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { globalConfigDir } from "../config.js";
 import type { Binding } from "./state.js";
+import { isSyncScratch } from "./sync-leftovers.js";
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 export function normalizeWindowsRoot(path: string): string {
@@ -42,7 +43,7 @@ export function checkoutCandidates(root: string): CheckoutCandidate[] {
 }
 function candidate(directory: string): CheckoutCandidate[] {
   const binding = json<Binding>(join(directory, "binding.json")), secrets = json<Record<string, unknown>>(join(directory, "secrets-binding.json"));
-  const hasState = existsSync(directory) && readdirSync(directory).some(n => n !== ".code-butler" && n !== "archived-connection.json" && !/^capture-(?:\d+-)?[a-f0-9-]{36}\.sqlite(?:-wal|-shm)?$/i.test(n));
+  const hasState = existsSync(directory) && readdirSync(directory).some(n => n !== ".code-butler" && n !== "archived-connection.json" && !isSyncScratch(n));
   return binding || secrets || hasState ? [{ key: directory.split(/[\\/]/).at(-1)!, directory, ...(binding ? { binding } : {}), ...(secrets ? { secrets } : {}) }] : [];
 }
 export function checkoutNeedsRepair(root: string): boolean {

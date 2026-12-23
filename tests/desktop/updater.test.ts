@@ -29,10 +29,10 @@ function testSigner() {
 
 const installerName = platformKey().startsWith("windows") ? "Code-Butler_2.1.0_x64-setup.exe" : "Code-Butler-macOS-2.1.0-signed.pkg";
 const installerUrl = `https://github.com/hcipherdev/CodeButler/releases/download/v2.1.0/${installerName}`;
-function server(manifest: unknown, installer: Buffer, options: { manifestStatus?: number; finalUrl?: string } = {}) {
+function server(manifest: unknown, installer: Buffer | Response, options: { manifestStatus?: number; finalUrl?: string } = {}) {
   return vi.fn(async (url: string) => {
     if (url.endsWith("latest.json")) return new Response(JSON.stringify(manifest), { status: options.manifestStatus ?? 200 });
-    const response = new Response(new Uint8Array(installer), { status: 200 });
+    const response = installer instanceof Response ? installer : new Response(new Uint8Array(installer), { status: 200 });
     Object.defineProperty(response, "url", { value: options.finalUrl ?? "https://objects.githubusercontent.com/github-production-release-asset/123" });
     return response;
   }) as unknown as typeof fetch;
@@ -95,6 +95,33 @@ describe("checking and downloading updates", () => {
     expect(result.file).toBe(join(home, "updates", installerName));
     expect(readFileSync(result.file)).toEqual(installer);
     expect(JSON.parse(readFileSync(join(home, "updates", "pending.json"), "utf8"))).toEqual({ version: "2.1.0", file: result.file, sha256: createHash("sha256").update(installer).digest("hex") });
+  });
+
+  it.each(["known", "missing", "encoded"] as const)("reports live installer progress with a %s response length", async length => {
+    const signer = testSigner();
+    const firstChunk = Buffer.from("first ");
+    const secondChunk = Buffer.from("second");
+    const installer = Buffer.concat([firstChunk, secondChunk]);
+    const manifest = { version: "2.1.0", platforms: { [platformKey()]: { url: installerUrl, signature: signer.signFile(installer) } } };
+    const headers = new Headers();
+    if (length !== "missing") headers.set("content-length", String(installer.length));
+    if (length === "encoded") headers.set("content-encoding", "gzip");
+    const { readable, writable } = new TransformStream<Uint8Array>();
+    const writer = writable.getWriter();
+    const response = new Response(readable, { headers });
+    const report = vi.fn();
+    const download = downloadUpdate("2.1.0", server(manifest, response), "2.0.0", signer.pub, undefined, report);
+
+    await writer.write(firstChunk);
+    const progress = (receivedBytes: number) => ({ phase: "downloading", receivedBytes, ...(length === "known" ? { totalBytes: installer.length } : {}) });
+    await vi.waitFor(() => expect(report.mock.calls).toEqual([[progress(0)], [progress(firstChunk.length)]]));
+    expect(existsSync(join(home, "updates", "pending.json"))).toBe(false);
+
+    await writer.write(secondChunk);
+    await writer.close();
+    const result = await download;
+    expect(report).toHaveBeenLastCalledWith({ phase: "verifying" });
+    expect(readFileSync(result.file)).toEqual(installer);
   });
 
   it("refuses a bad signature, an unexpected host or redirect, and a stale version, saving nothing", async () => {

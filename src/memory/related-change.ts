@@ -91,8 +91,16 @@ export function anchorsIn(text: string, anchors: Anchor[]): Anchor[] {
 
 /** The part of a stored commit diff that belongs to one file, or undefined when it is absent. */
 export function fileDiffSection(diffSummary: string, filePath: string): FileDiffSection | undefined {
-  const truncatedDiff = TRUNCATION_MARKER.test(diffSummary);
-  const sections = diffSummary.split(/^diff --git /m).slice(1);
+  return sectionFor(splitDiff(diffSummary), filePath);
+}
+
+interface SplitDiff { sections: string[]; truncated: boolean }
+
+function splitDiff(diffSummary: string): SplitDiff {
+  return { sections: diffSummary.split(/^diff --git /m).slice(1), truncated: TRUNCATION_MARKER.test(diffSummary) };
+}
+
+function sectionFor({ sections, truncated: truncatedDiff }: SplitDiff, filePath: string): FileDiffSection | undefined {
   const index = sections.findIndex((section) => {
     const header = section.slice(0, section.indexOf("\n") >>> 0);
     return header === `a/${filePath} b/${filePath}` || header.startsWith(`a/${filePath} b/`) || header.endsWith(` b/${filePath}`);
@@ -177,50 +185,119 @@ const MAX_REPOSITORY_SECTIONS = 20_000;
 /** Commits never change, so a section read once serves the whole process. */
 const repositorySections = new Map<string, FileDiffSection | null>();
 
-function repositorySection(store: MemoryStore, hash: string, filePath: string): FileDiffSection | undefined {
+const sectionKey = (repo: string, hash: string, filePath: string) => `${repo}\0${hash}\0${filePath}`;
+function repositoryRoot(store: MemoryStore): string {
   const root = store.paths.rootDir;
-  const repo = basename(root) === ".code-butler" ? dirname(root) : root;
-  const key = (commitHash: string) => `${repo}\0${commitHash}\0${filePath}`;
-  if (!repositorySections.has(key(hash))) {
-    // One git call reads this file's change in every indexed commit that may need it.
-    const hashes = [...new Set([hash, ...fileCommits(store, filePath).map((commit) => commit.hash)])]
-      .filter((commitHash) => !repositorySections.has(key(commitHash)));
-    if (repositorySections.size + hashes.length > MAX_REPOSITORY_SECTIONS) repositorySections.clear();
-    readRepositorySections(repo, filePath, hashes, (commitHash, section) => repositorySections.set(key(commitHash), section));
-  }
-  return repositorySections.get(key(hash)) ?? undefined;
+  return basename(root) === ".code-butler" ? dirname(root) : root;
 }
 
-function readRepositorySections(
-  repo: string,
-  filePath: string,
-  hashes: string[],
-  save: (hash: string, section: FileDiffSection | null) => void
-): void {
-  let output: string;
+function repositorySection(store: MemoryStore, hash: string, filePath: string): FileDiffSection | undefined {
+  const repo = repositoryRoot(store);
+  if (!repositorySections.has(sectionKey(repo, hash, filePath))) {
+    // One git call reads this file's change in every indexed commit that may need it.
+    const hashes = [...new Set([hash, ...fileCommits(store, filePath).map((commit) => commit.hash)])]
+      .filter((commitHash) => !repositorySections.has(sectionKey(repo, commitHash, filePath)));
+    if (repositorySections.size + hashes.length > MAX_REPOSITORY_SECTIONS) repositorySections.clear();
+    readRepositorySections(repo, new Map(hashes.map((commitHash) => [commitHash, [filePath]])));
+  }
+  return repositorySections.get(sectionKey(repo, hash, filePath)) ?? undefined;
+}
+
+/** Keeps a git command line well below the 32,767 characters Windows allows. */
+const MAX_PATHS_LENGTH = 12_000;
+
+/**
+ * Reads ahead, in a few git calls, the changes that checking every memory would otherwise read
+ * with one call per related file; starting git is slow on Windows. Needs an open read cache.
+ * Whatever this leaves out is still read on demand.
+ */
+export function preloadRepositorySections(store: MemoryStore): void {
+  cachedRead(store, "repository-sections-preloaded", () => {
+    const repo = repositoryRoot(store);
+    const files = store.db.prepare(`
+      select distinct file.value as path
+        from (select related_files_json as files from memories union all select related_files_json from memory_candidates),
+             json_each(case when json_valid(files) then files else '[]' end) as file
+       where file.type = 'text' order by path`).all() as Array<{ path: string }>;
+    const wanted = new Map<string, { commit: CommitRecord; files: string[] }>();
+    for (const { path } of files) {
+      for (const commit of fileCommits(store, path)) {
+        const entry = wanted.get(commit.hash) ?? { commit, files: [] };
+        entry.files.push(path); wanted.set(commit.hash, entry);
+      }
+    }
+    const byFile = new Map<string, string[]>();
+    let room = MAX_REPOSITORY_SECTIONS - repositorySections.size;
+    for (const { commit, files: paths } of wanted.values()) {
+      const stored = splitDiff(commit.diffSummary);
+      for (const path of paths) {
+        if (room <= 0) break;
+        const section = sectionFor(stored, path);
+        if (section && !section.truncated || repositorySections.has(sectionKey(repo, commit.hash, path))) continue;
+        byFile.set(path, [...(byFile.get(path) ?? []), commit.hash]); room -= 1;
+      }
+    }
+    let batch = new Map<string, string[]>(), length = 0;
+    const flush = () => { if (batch.size) readRepositorySections(repo, batch); batch = new Map(); length = 0; };
+    for (const [path, hashes] of byFile) {
+      if (length + path.length > MAX_PATHS_LENGTH) flush();
+      length += path.length + 20;
+      for (const hash of hashes) batch.set(hash, [...(batch.get(hash) ?? []), path]);
+    }
+    flush();
+    return true;
+  });
+}
+
+/** Saves the change to each wanted file in each commit; null when this repository has no such change. */
+function readRepositorySections(repo: string, wanted: ReadonlyMap<string, readonly string[]>): void {
+  const save = (hash: string, diff: SplitDiff | undefined) => {
+    for (const filePath of wanted.get(hash) ?? []) repositorySections.set(sectionKey(repo, hash, filePath), diff && sectionFor(diff, filePath) || null);
+  };
+  const git = (args: string[], input: string) => execFileSync(gitExecutable(), args, {
+    cwd: repo, encoding: "utf8", input, maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "ignore"], windowsHide: true
+  });
+  const read = (hashes: string[]): void => {
+    if (!hashes.length) return;
+    const filePaths = [...new Set(hashes.flatMap((hash) => wanted.get(hash) ?? []))];
+    let output: string;
+    try {
+      // Reading one file at a time never pairs renames, so a batch must not either.
+      output = git(["show", "--stdin", "--format=%x01%H", "--no-ext-diff", "--no-color", "--no-renames", "--unified=5", "--",
+        ...filePaths.map((filePath) => `:(literal)${filePath}`)], `${hashes.join("\n")}\n`);
+    } catch {
+      // Too much output for one call: halve it. One commit that still fails has nothing to read.
+      if (hashes.length === 1) return save(hashes[0]!, undefined);
+      const middle = Math.ceil(hashes.length / 2);
+      read(hashes.slice(0, middle)); read(hashes.slice(middle));
+      return;
+    }
+    const seen = new Set<string>();
+    for (const chunk of output.split(/^\u0001(?=[0-9a-f]{40,64}$)/m).slice(1)) {
+      const newline = chunk.indexOf("\n");
+      const hash = (newline < 0 ? chunk : chunk.slice(0, newline)).trim();
+      seen.add(hash);
+      save(hash, newline < 0 ? undefined : splitDiff(chunk.slice(newline + 1)));
+    }
+    for (const hash of hashes) if (!seen.has(hash)) save(hash, undefined);
+  };
+  // Memory synced from another device can name commits this repository lacks, and one of them
+  // makes git reject the whole list.
+  const hashes = [...wanted.keys()];
+  let known = new Set<string>();
   try {
-    output = execFileSync(gitExecutable(), [
-      "show", "--format=%x01%H", "--no-ext-diff", "--no-color", "--unified=5", ...hashes, "--", `:(literal)${filePath}`
-    ], { cwd: repo, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-  } catch {
-    // One unknown commit fails the whole call; read the rest one by one.
-    if (hashes.length > 1) for (const hash of hashes) readRepositorySections(repo, filePath, [hash], save);
-    else if (hashes[0]) save(hashes[0], null);
-    return;
-  }
-  const seen = new Set<string>();
-  for (const chunk of output.split("\u0001").slice(1)) {
-    const newline = chunk.indexOf("\n");
-    const hash = (newline < 0 ? chunk : chunk.slice(0, newline)).trim();
-    seen.add(hash);
-    save(hash, newline < 0 ? null : fileDiffSection(chunk.slice(newline + 1), filePath) ?? null);
-  }
-  for (const hash of hashes) if (!seen.has(hash)) save(hash, null);
+    known = new Set(git(["cat-file", "--batch-check=%(objectname) %(objecttype)"], `${hashes.join("\n")}\n`)
+      .split("\n").filter((line) => line.trimEnd().endsWith(" commit")).map((line) => line.split(" ")[0]!));
+  } catch { /* Not a repository, or no git: nothing can be read. */ }
+  for (const hash of hashes) if (!known.has(hash)) save(hash, undefined);
+  read(hashes.filter((hash) => known.has(hash)));
 }
 
 /** Indexed commits that touched a file, newest first. */
 export function fileCommits(store: MemoryStore, filePath: string): CommitRecord[] {
+  // One shared record per commit: a commit carries its whole diff and appears under every file it touched.
   return cachedRead(store, `file-commits-desc:${filePath}`, () => store.findCommits({ filePath, limit: 100 })
+    .map((commit) => cachedRead(store, `commit:${commit.hash}`, () => commit) ?? commit)
     .sort((left, right) => right.authoredAt.localeCompare(left.authoredAt) || right.hash.localeCompare(left.hash)));
 }
 

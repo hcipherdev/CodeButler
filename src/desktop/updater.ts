@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:
 import { basename, join } from "node:path";
 import { globalConfigDir } from "../config.js";
 import { buildInfo, type BuildInfo } from "../runtime.js";
+import type { UpdateDownloadProgress } from "./update-progress.js";
 
 /**
  * Public half of `secrets/updater/code-butler-updater.key` (the base64 `.pub` file that
@@ -121,7 +122,7 @@ export const updatesDirectory = () => join(globalConfigDir(), "updates");
  * `updates/pending.json` for the desktop shell to launch. The URL always comes from a fresh copy
  * of the manifest, never from the page, and only GitHub release hosts are accepted.
  */
-export async function downloadUpdate(version: string, fetchImpl: typeof fetch = fetch, current: string = installedVersion(), publicKey: string = UPDATE_PUBLIC_KEY, distribution: BuildInfo["distribution"] = buildInfo.distribution): Promise<{ version: string; file: string }> {
+export async function downloadUpdate(version: string, fetchImpl: typeof fetch = fetch, current: string = installedVersion(), publicKey: string = UPDATE_PUBLIC_KEY, distribution: BuildInfo["distribution"] = buildInfo.distribution, onProgress?: (progress: UpdateDownloadProgress) => void): Promise<{ version: string; file: string }> {
   if (distribution === "store") throw new Error(STORE_MANAGED);
   if (isWindowsDesktopTest()) throw new Error(MANUAL_INSTALL);
   const manifest = await fetchManifest(fetchImpl);
@@ -142,8 +143,26 @@ export async function downloadUpdate(version: string, fetchImpl: typeof fetch = 
   if (final.protocol !== "https:" || !DOWNLOAD_HOSTS.has(final.hostname)) throw new Error("The download was redirected to an unexpected site.");
   const declared = Number(response.headers.get("content-length") ?? 0);
   if (declared > MAX_INSTALLER_BYTES) throw new Error("The installer is larger than expected.");
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > MAX_INSTALLER_BYTES) throw new Error("The installer is larger than expected.");
+  if (!response.body) throw new Error("The download did not contain an installer.");
+  const encoding = response.headers.get("content-encoding");
+  const totalBytes = Number.isSafeInteger(declared) && declared > 0 && (!encoding || encoding === "identity") ? declared : undefined;
+  const chunks: Uint8Array[] = [];
+  let receivedBytes = 0;
+  let lastReportedAt = -Infinity;
+  const reportDownload = () => onProgress?.({ phase: "downloading", receivedBytes, ...(totalBytes !== undefined && receivedBytes <= totalBytes ? { totalBytes } : {}) });
+  reportDownload();
+  for await (const chunk of response.body) {
+    receivedBytes += chunk.byteLength;
+    if (receivedBytes > MAX_INSTALLER_BYTES) throw new Error("The installer is larger than expected.");
+    chunks.push(chunk);
+    const now = performance.now();
+    if (onProgress && now - lastReportedAt >= 100) {
+      lastReportedAt = now;
+      reportDownload();
+    }
+  }
+  onProgress?.({ phase: "verifying" });
+  const bytes = Buffer.concat(chunks, receivedBytes);
   if (!verifyMinisign(publicKey, asset.signature, bytes)) throw new Error("The installer's signature did not match. It was not saved; try again later.");
 
   // Only the newest verified installer is kept.

@@ -19,6 +19,8 @@ export interface TemporaryMemoryExtractionOptions {
 const TEMPORARY_MEMORY_RECENT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 const TEMPORARY_MEMORY_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_TEMPORARY_MEMORIES_PER_CONVERSATION = 8;
+/** The summary is what agents read; the chunk itself stays one read_memory_source call away. */
+const TEMPORARY_SUMMARY_CHARS = 600;
 
 export function extractTemporaryMemories(
   conversations: ExtractorConversationInput[],
@@ -54,7 +56,8 @@ export function extractTemporaryMemories(
           locator: `${conversation.sourceId}:chunk:${chunkIndex}`
         }
       ];
-      const summary = cleanSentence(chunk.text);
+      const sentence = cleanSentence(chunk.text);
+      const summary = cutAtWord(sentence, TEMPORARY_SUMMARY_CHARS);
       const title = titleFromText(summary);
       const memory: TemporaryMemoryUpsertInput = {
         id: stableTemporaryMemoryId(conversation.sourceId, kind, summary),
@@ -62,7 +65,8 @@ export function extractTemporaryMemories(
         kind,
         title,
         summary,
-        details: chunk.text.trim(),
+        // The full text is kept only when the summary is cut, so working-context search still sees all of it.
+        details: summary.length < sentence.length ? chunk.text.trim() : "",
         relatedFiles,
         evidence,
         confidence: confidenceForKind(kind),
@@ -140,6 +144,13 @@ function titleFromText(text: string): string {
 
 function cleanSentence(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+function cutAtWord(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const cut = text.slice(0, limit);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > limit * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
 function detectFileMentions(text: string): string[] {

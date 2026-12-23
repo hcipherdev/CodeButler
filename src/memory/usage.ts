@@ -76,6 +76,13 @@ export function recordMemoryAttention(store: MemoryStore, ref: MemoryUsageRef, k
   ).run(id, ref.id, ref.category, ref.layer, kind, day, deviceId).changes);
 }
 
+/** The latest attention day of every memory in a category that has one, read in one query. */
+export function lastAttentionDays(db: MemoryStore["db"], category: MemoryUsageRef["category"]): Map<string, string> {
+  const rows = db.prepare("select memory_id, max(day) as day from memory_usage where category = ? group by memory_id")
+    .all(category) as Array<{ memory_id: string; day: string }>;
+  return new Map(rows.map((row) => [row.memory_id, row.day]));
+}
+
 /** The latest day any device used the memory or an AI review proposed a correction to it. */
 export function lastAttentionDay(store: MemoryStore, category: MemoryUsageRef["category"], id: string): string | undefined {
   const row = store.db.prepare("select max(day) as day from memory_usage where memory_id = ? and category = ?")
